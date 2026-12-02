@@ -46,6 +46,10 @@ interface DirectChatInputProps {
   wakeWordStatus?: string;
   wakeWordDetected?: boolean;
   liveTranscript?: string;
+  /** Two-command voice session: honest status text (null = wake-word mode). */
+  voiceSessionLabel?: string | null;
+  /** True while a two-command voice session is open. */
+  voiceSessionActive?: boolean;
   languagePreference?: LanguagePreference;
   onChangeLanguage?: (lang: LanguagePreference) => void;
 }
@@ -70,6 +74,8 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
   wakeWordStatus = 'listening',
   wakeWordDetected = false,
   liveTranscript = '',
+  voiceSessionLabel = null,
+  voiceSessionActive = false,
   languagePreference = 'auto',
   onChangeLanguage,
 }) => {
@@ -224,7 +230,9 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
               type="button"
               onClick={onToggleWakeWord}
               className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all backdrop-blur-md cursor-pointer border ${
-                wakeWordDetected
+                voiceSessionActive
+                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
+                  : wakeWordDetected
                   ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
                   : isSpeaking
                   ? 'bg-slate-800/40 border-slate-700/40 text-slate-400'
@@ -234,7 +242,12 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
               }`}
               title="Click to toggle automatic wake-word listening"
             >
-              {wakeWordDetected ? (
+              {voiceSessionLabel ? (
+                <>
+                  <Sparkles className="w-3 h-3 text-emerald-400 animate-spin" />
+                  <span>{voiceSessionLabel}</span>
+                </>
+              ) : wakeWordDetected ? (
                 <>
                   <Sparkles className="w-3 h-3 text-emerald-400 animate-spin" />
                   <span>"Krisha" detected — Turning on!</span>

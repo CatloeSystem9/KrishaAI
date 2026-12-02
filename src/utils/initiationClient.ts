@@ -23,6 +23,7 @@
  *   on its own. It only reacts to events the server already produced.
  */
 import type { InitiationAck, InitiationRecord, InitiationSkipReason } from '../agent/initiation/contracts';
+import type { Reminder } from '../agent/reminders/reminderTypes';
 
 export interface InitiationSettings {
   /** Master switch — no initiation runs while this is off. */
@@ -91,6 +92,19 @@ export interface InitiationClientDeps {
   executeTask: (prompt: string) => Promise<{ success: boolean; summary: string }>;
   /** Deliver a message to the user (conversation + optional voice). */
   deliver: (text: string, opts: { title?: string; speak?: boolean }) => void;
+  /**
+   * Deliver a DUE REMINDER to the user.
+   *
+   * A reminder is not an autonomous mission — it is an alarm the user asked
+   * for. It therefore gets its own delivery path (OS notification + chat
+   * message + optional voice) and is never suppressed by quiet hours or a
+   * busy user. Returns an honest result: a failed delivery keeps the
+   * reminder pending on the server so it is retried.
+   */
+  deliverReminder?: (
+    reminder: Reminder | undefined,
+    record: InitiationRecord
+  ) => Promise<{ success: boolean; summary?: string }> | { success: boolean; summary?: string };
   /** Surface a short notice (activity feed). */
   notify: (text: string, level?: 'info' | 'success' | 'error') => void;
   /** Report the outcome back to the server. */
@@ -189,7 +203,11 @@ export class InitiationClient {
     this.diagnostics.lastReceivedAt = this.nowFn();
 
     try {
-      const skip = record.kind === 'nightly_maintenance' ? null : this.eligibilitySkip(record);
+      // A reminder is an alarm the user EXPLICITLY asked for. It is exempt
+      // from the autonomous-initiation eligibility rules (quiet hours, a busy
+      // user, the master switch) — an alarm the user requested must ring.
+      const isReminder = record.kind === 'reminder';
+      const skip = record.kind === 'nightly_maintenance' || isReminder ? null : this.eligibilitySkip(record);
       if (skip) {
         this.diagnostics.skipped += 1;
         // A TRANSIENT skip must not lose the work: quiet hours and a busy
@@ -198,6 +216,11 @@ export class InitiationClient {
           return;
         }
         await this.report({ id: record.id, success: false, skipped: skip });
+        return;
+      }
+
+      if (isReminder) {
+        await this.deliverDueReminder(record);
         return;
       }
 
@@ -280,6 +303,38 @@ export class InitiationClient {
   }
 
   // ------------------------------------------------------------- internals
+
+  /**
+   * Deliver a due reminder through the REMINDER path (OS notification + chat
+   * + optional voice), never the generic autonomous-initiation path.
+   *
+   * The outcome is reported honestly: when the delivery fails the server
+   * keeps the reminder pending and retries it, so a failed alarm is never
+   * silently consumed.
+   */
+  private async deliverDueReminder(record: InitiationRecord): Promise<void> {
+    const reminder = record.payload?.reminder as Reminder | undefined;
+    let success = false;
+    let summary: string | undefined;
+
+    if (this.deps.deliverReminder) {
+      try {
+        const outcome = await this.deps.deliverReminder(reminder, record);
+        success = outcome.success;
+        summary = outcome.summary;
+      } catch (err: any) {
+        success = false;
+        summary = err?.message || String(err);
+      }
+    } else {
+      summary = 'no reminder delivery is attached';
+    }
+
+    if (success) this.diagnostics.executed += 1;
+    else this.diagnostics.failed += 1;
+
+    await this.report({ id: record.id, success, summary });
+  }
 
   /**
    * Should this initiation be skipped right now? Returns the reason, or null

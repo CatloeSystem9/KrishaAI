@@ -292,5 +292,6 @@ export type ActiveModal =
   | 'globe'
   | 'transcribe'
   | 'habits'
+  | 'reminders'
   | 'arcade'
   | 'screen_vision';

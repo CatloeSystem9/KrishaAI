@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Security Event Intelligence (Phase E.1) — normalized event schema.
  *
  * Phase E unifies security-relevant metadata from the EXISTING subsystems
@@ -43,7 +43,8 @@ export type SecurityEventVia =
   | 'monitor-events'
   | 'lpv-sink'
   | 'stop-sampler'
-  | 'defender-check';
+  | 'defender-check'
+  | 'audit-replay';
 
 /** Subject references are metadata only; paths are allowed (existing audit
  *  records already carry them); command lines and contents never are. */

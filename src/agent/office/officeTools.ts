@@ -17,13 +17,36 @@
  *    Gemini call (like research — online content acquisition) and writes the
  *    local file. No screenshots, no file uploads; artifacts stay on-device.
  */
-import type { AgentTool, ToolResult } from '../types';
+import type { AgentTool, ToolContext, ToolResult } from '../types';
 import { ok, fail } from '../types';
 
 const FS_READ = ['filesystem.read'] as const;
 const FS_WRITE = ['filesystem.write'] as const;
 
 const REQUEST_TIMEOUT_MS = 120_000; // generation includes one model call
+
+/** Learned knowledge forwarded to a model-backed generation call (bounded). */
+const LEARNED_CONTEXT_MAX_CHARS = 1200;
+
+/**
+ * Take the learned-knowledge block the Agent Core attached to this task and
+ * hand it to the model-backed generation call — line-aware, so the block is
+ * never cut in the middle of an entry. Unrelated tools never receive it.
+ */
+function learnedContextForModel(ctx?: ToolContext): string | undefined {
+  const raw = typeof ctx?.learnedContext === 'string' ? ctx.learnedContext.trim() : '';
+  if (!raw) return undefined;
+  if (raw.length <= LEARNED_CONTEXT_MAX_CHARS) return raw;
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of raw.split('\n')) {
+    const next = used + line.length + 1;
+    if (next > LEARNED_CONTEXT_MAX_CHARS) break;
+    kept.push(line);
+    used = next;
+  }
+  return kept.length ? kept.join('\n') : undefined;
+}
 
 let BASE_URL = '';
 
@@ -114,7 +137,7 @@ export function createOfficeTools(): AgentTool[] {
       verification: { strategy: 'state_check', description: 'The file is re-opened and verified after the model content lands in it.' },
       timeoutMs: 120_000,
       retryPolicy: { maxAttempts: 1 },
-      async execute(input, _ctx): Promise<ToolResult> {
+      async execute(input, ctx): Promise<ToolResult> {
         const path = String(input.path ?? '').trim();
         const topic = String(input.topic ?? '').trim();
         if (!path) return fail('spreadsheet.generate requires a file path', { errorKind: 'invalid_input', retryable: false });
@@ -126,6 +149,8 @@ export function createOfficeTools(): AgentTool[] {
           columns: Array.isArray(input.columns) ? input.columns : undefined,
           rows: typeof input.rows === 'number' ? input.rows : undefined,
           overwrite: input.overwrite === true,
+          // Learned knowledge for THIS task only — the server validates it.
+          learnedContext: learnedContextForModel(ctx),
         }));
       },
     },
@@ -230,7 +255,7 @@ export function createOfficeTools(): AgentTool[] {
       verification: { strategy: 'state_check', description: 'Post-write size + zip-container verification after the generated content lands.' },
       timeoutMs: 120_000,
       retryPolicy: { maxAttempts: 1 },
-      async execute(input, _ctx): Promise<ToolResult> {
+      async execute(input, ctx): Promise<ToolResult> {
         const path = String(input.path ?? '').trim();
         const topic = String(input.topic ?? '').trim();
         if (!path) return fail('presentation.generate requires a file path', { errorKind: 'invalid_input', retryable: false });
@@ -241,6 +266,8 @@ export function createOfficeTools(): AgentTool[] {
           topic,
           slides: typeof input.slides === 'number' ? input.slides : undefined,
           overwrite: input.overwrite === true,
+          // Learned knowledge for THIS task only — the server validates it.
+          learnedContext: learnedContextForModel(ctx),
         }));
       },
     },

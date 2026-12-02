@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Incident Orchestration (Phase F) — types.
  *
  * Phase F coordinates the EXISTING security subsystems (A–E) into traceable
@@ -178,6 +178,9 @@ export interface Incident {
    *  invalidates it). */
   containmentAuthorityEpoch: number | null;
   pendingOperatorDecision: string | null;
+  /** R8 family cluster link - incidents for executables from the same
+   *  directory share this key (malware family campaigns). */
+  familyKey: string | null;
 }
 
 export interface IncidentAuditEvent {
@@ -198,6 +201,8 @@ export interface IncidentStoreOptions {
   maxEvidencePerIncident?: number;
   /** Evidence older than this (at attach time) is marked stale. */
   staleEvidenceMs?: number;
+  /** RESOLVED incidents older than this are auto-CLOSED (default 7 days). */
+  resolvedRetentionMs?: number;
   /** Persist state to the E5 store across restarts. */
   persistPath?: string | null;
   now?: () => number;

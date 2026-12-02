@@ -61,7 +61,14 @@ import {
 } from './utils/fileSystemAccess';
 import { KrishaAvatar, VideoAnimationPose } from './components/KrishaAvatar';
 import { KrixAvatar, startKrixAudioAnalysis, stopKrixAudioAnalysis } from './components/KrixAvatar3D';
-import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, type AgentSystem } from './agent/bridge';
+import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, type AgentSystem } from './agent/bridge';
+import { looksLikeReminderRequest } from './agent/reminders/reminderParser';
+import {
+  createReminder,
+  getUserTimeZone,
+  showReminderNotification,
+  type ReminderCreateResponse,
+} from './utils/reminderClient';
 import { getIdentityService } from './agent/identity';
 import { getRuntimeWatchdog } from './utils/runtimeWatchdog';
 import {
@@ -70,7 +77,12 @@ import {
   type InactivityTransition,
 } from './utils/conversationInactivity';
 import { setVoiceOutputActivityListener } from './utils/audio';
-import { getConversationTurnManager } from './utils/conversationTurnManager';
+import {
+  getConversationTurnManager,
+  DEFAULT_SESSION_COMMANDS,
+  type VoiceSessionDiagnostics,
+} from './utils/conversationTurnManager';
+import { VoiceSessionController } from './utils/voiceSessionController';
 import { getCameraVisionService, deliverWhenNotSpeaking, type CameraStatus } from './utils/cameraVision';
 import { CameraVisionPanel } from './components/CameraVisionPanel';
 import type { WakeWordDiagnosticKind } from './utils/wakeWordListener';
@@ -113,6 +125,7 @@ import { HabitsModal } from './components/HabitsModal';
 import { ScreenVisionCard } from './components/ScreenVisionCard';
 import { ScreenVisionModal } from './components/ScreenVisionModal';
 import { ArcadeModal } from './components/arcade/ArcadeModal';
+import { RemindersModal } from './components/RemindersModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { GameId } from './components/arcade/types';
 import OfflineBanner from './components/OfflineBanner';
@@ -133,6 +146,13 @@ import {
   buildHabitAction,
   getTodayDateString,
 } from './utils/habitStorage';
+
+/**
+ * Chat request deadline. A server that dies mid-request must never leave the
+ * UI stuck on "Krisha is thinking…" — every request carries its own deadline
+ * and is retried at most once.
+ */
+const CHAT_REQUEST_TIMEOUT_MS = 120_000;
 
 export default function App() {
   // State
@@ -304,6 +324,8 @@ export default function App() {
   settingsRef.current = settings;
   const isSpeakingRef = useRef(false);
   isSpeakingRef.current = isSpeaking;
+  const isLoadingRef = useRef(false);
+  isLoadingRef.current = isLoading;
   const activeConvoIdRef = useRef<string | null>(activeConvoId);
   activeConvoIdRef.current = activeConvoId;
   const conversationsRef = useRef(conversations);
@@ -454,6 +476,87 @@ export default function App() {
     []
   );
 
+  /**
+   * Reminders & Alarms — the deterministic chat path.
+   *
+   * The TIME is resolved by the server-side parser; Krisha only phrases the
+   * confirmation. An ambiguous request ("remind me tomorrow") produces a
+   * CLARIFICATION — never a silently chosen time.
+   */
+  const handleReminderRequest = async (text: string): Promise<void> => {
+    const userMsg: Message = {
+      id: 'msg_' + Date.now(),
+      role: 'user',
+      content: text.trim(),
+      timestamp: Date.now(),
+    };
+    setConversations((prev) => {
+      const target = prev.find((c) => c.id === activeConvoIdRef.current) || prev[0];
+      if (!target) return prev;
+      const updated = { ...target, updatedAt: Date.now(), messages: [...target.messages, userMsg] };
+      const next = prev.map((c) => (c.id === updated.id ? updated : c));
+      saveStoredConversations(next);
+      return next;
+    });
+
+    setIsLoading(true);
+    setExpression('listening_attentive');
+
+    let reply: string;
+    let expression = 'gentle_smile';
+
+    try {
+      const response: ReminderCreateResponse = await createReminder({
+        text,
+        timezone: getUserTimeZone(),
+        source: 'chat',
+      });
+
+      if (response.status === 'created' && response.reminder) {
+        const r = response.reminder;
+        reply = `Done — I'll remind you ${r.whenLabel} to ${r.title}.`;
+        expression = 'happy_sparkle';
+        activityFeedRef.current?.push(`Reminder set: ${r.title} (${r.whenLabel}).`, 'success');
+      } else if (response.status === 'clarification') {
+        reply = response.clarification || 'When should I remind you?';
+        expression = 'curious_tilt';
+      } else if (response.status === 'list') {
+        const list = response.reminders ?? [];
+        const pending = list.filter((r) => r.status === 'pending');
+        reply = pending.length
+          ? `You have ${pending.length} pending reminder${pending.length === 1 ? '' : 's'}: ${pending
+              .map((r) => `${r.title} (${r.whenLabel})`)
+              .join('; ')}.`
+          : "You don't have any reminders scheduled right now.";
+        expression = 'gentle_smile';
+      } else if (response.status === 'cancelled' && response.reminder) {
+        reply = `Okay — I cancelled "${response.reminder.title}".`;
+        expression = 'gentle_smile';
+      } else if (response.status === 'completed' && response.reminder) {
+        reply = `Done — "${response.reminder.title}" is marked as complete.`;
+        expression = 'happy_sparkle';
+      } else if (response.status === 'updated' && response.reminder) {
+        reply = `Updated — "${response.reminder.title}" now fires ${response.reminder.whenLabel}.`;
+        expression = 'gentle_smile';
+      } else {
+        reply = response.error || "I couldn't set that reminder just now.";
+        expression = 'flustered_blush';
+      }
+    } catch (err: any) {
+      reply = err?.message || "I couldn't set that reminder just now.";
+      expression = 'flustered_blush';
+    }
+
+    setIsLoading(false);
+    deliverKrishaMessage(reply, expression, {
+      expression: expression as any,
+      intensity: 0.7,
+      gesture: 'none',
+      blushLevel: 0.15,
+      sentiment: 'neutral',
+    } as EmotionAnalysis, true);
+  };
+
   useEffect(() => {
     // Persistent Identity Foundation (Step 1): restore Krix's identity during
     // application startup — validated load from storage (create-once if
@@ -549,12 +652,30 @@ export default function App() {
         activityFeedRef.current?.resolve('turn:live');
       }
     });
-    setVoiceOutputActivityListener((started) => {
+    // Voice session view: the counter and the logical state are content-free
+    // and come straight from the turn manager (no parallel bookkeeping).
+    const detachVoiceSession = turnManager.subscribeVoiceSession((d) => {
+      const wasActive = voiceSessionWasActiveRef.current;
+      voiceSessionWasActiveRef.current = d.active;
+      setVoiceSession(d);
+      if (wasActive && !d.active) {
+        // The session closed — Krisha goes back to wake-word detection.
+        setReturningToWakeWord(true);
+        if (returningTimerRef.current) clearTimeout(returningTimerRef.current);
+        returningTimerRef.current = setTimeout(() => setReturningToWakeWord(false), 1800);
+      }
+    });
+    setVoiceOutputActivityListener((started, spokenText) => {
       // Krix actually speaking is meaningful conversational activity.
       if (started) inactivityTracker.notifyActivity('krix_reply');
       // Step 5: playback start/end drives the speaking phase of the live turn.
       if (started) turnManager.notifySpeechStarted();
       else turnManager.notifySpeechEnded();
+      // Echo guard: while Krisha's own voice is on the speaker, the mic must
+      // not turn her reply into a user command (and a wake word heard in her
+      // own echo is ignored). The text rides along so the listener can spot
+      // the speaker echo.
+      wakeWordManager.setPlaybackState(started, spokenText || '');
     });
     // Proactive Conversations (Step 4): ONE occasional, contextually chosen
     // message after sustained inactivity. Generation rides the existing chat
@@ -686,6 +807,35 @@ export default function App() {
           blushLevel: 0.2,
         } as EmotionAnalysis, opts.speak !== false);
       },
+      // Reminders & Alarms — the ALARM delivery path: an OS notification plus
+      // a real chat message (and voice). A failed delivery is reported
+      // honestly so the server keeps the reminder pending and retries it.
+      deliverReminder: (reminder, record) => {
+        try {
+          const title = reminder?.title || record.title || 'your reminder';
+          const when = reminder ? new Date(reminder.fireAt).toLocaleString() : '';
+          const shown = reminder ? showReminderNotification(reminder) : false;
+          const prefix = reminder?.missed ? 'This one is late — ' : '';
+          deliverKrishaMessage(
+            `${prefix}⏰ ${title}${when ? ` (${when})` : ''}`,
+            'happy_sparkle',
+            {
+              expression: 'happy_sparkle',
+              intensity: 0.9,
+              gesture: 'subtle_nod',
+              blushLevel: 0.1,
+            } as EmotionAnalysis,
+            true
+          );
+          activityFeedRef.current?.push(`Reminder: ${title}`, 'info');
+          return {
+            success: true,
+            summary: shown ? 'OS notification shown and delivered in chat' : 'delivered in chat',
+          };
+        } catch (err: any) {
+          return { success: false, summary: err?.message || String(err) };
+        }
+      },
       notify: (text, level) => {
         activityFeedRef.current?.push(text, level || 'info');
       },
@@ -784,6 +934,11 @@ export default function App() {
       watchdog.stop();
       detachInactivity();
       detachTurnPhases();
+      detachVoiceSession();
+      if (returningTimerRef.current) {
+        clearTimeout(returningTimerRef.current);
+        returningTimerRef.current = null;
+      }
       proactiveServiceRef.current?.detach();
       proactiveServiceRef.current = null;
       detachGoalStatusSync();
@@ -1533,6 +1688,17 @@ export default function App() {
     // records and briefs.
     agentSystemRef.current?.goals?.observeMessage(text);
 
+    // ---- Reminders & Alarms (deterministic path) ----
+    // A reminder request is scheduled by the SERVER-SIDE parser: the time
+    // semantics are exactly what a language model gets wrong, so they are
+    // never decided by the model. A single-clause request is handled here,
+    // without a model round-trip; a compound request goes through the agent
+    // loop, which plans a `reminder.create` step over the same server API.
+    if (looksLikeReminderRequest(text) && !isMultiStepRequest(text)) {
+      await handleReminderRequest(text);
+      return;
+    }
+
     // ---- Agent Core delegation (Phase 1 / 4 / 5 / 6 / 9 + Deep Research capability) ----
     // Multi-step, screen-observation, mouse-control, keyboard-control,
     // filesystem/application, and deep-research requests run through the agent
@@ -1640,6 +1806,8 @@ export default function App() {
       const isClientOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (isClientOffline) {
         const offlineReplyData = generateOfflineAppResponse(appCmd, settings.userName, settings.languagePreference);
+        // Local copy — the shared `userEmotion` below is not in scope yet here.
+        const userEmotionLocal = analyzeSentimentAndKeywords(text);
         setLastSpokenText(offlineReplyData.reply);
         setExpression(offlineReplyData.expression as any);
         setEmotionData(offlineReplyData.emotionData as any);
@@ -1654,16 +1822,43 @@ export default function App() {
           appAction: detectedAppAction || undefined,
         };
 
-        const finalMessages = [...targetConvo.messages, botMsg];
-        const finalConvo = {
-          ...targetConvo,
-          updatedAt: Date.now(),
-          messages: finalMessages,
+        // NOTE: this branch runs BEFORE the shared conversation bookkeeping
+        // below, so it cannot use `targetConvo` / `updatedConversations`
+        // (they are still in their temporal dead zone here — a hard
+        // ReferenceError). Build the offline conversation locally instead.
+        const offlineUserMsg: Message = {
+          id: 'msg_' + Date.now(),
+          role: 'user',
+          content: text.trim(),
+          timestamp: Date.now(),
+          expression: detectedAppAction ? 'happy_sparkle' : userEmotionLocal.expression,
+          emotionData: userEmotionLocal,
+          appAction: detectedAppAction || undefined,
         };
 
-        const finalConversations = updatedConversations.map((c) =>
-          c.id === finalConvo.id ? finalConvo : c
-        );
+        const offlineBaseConvo = currentConversation;
+        const finalConvo = offlineBaseConvo
+          ? {
+              ...offlineBaseConvo,
+              updatedAt: Date.now(),
+              messages: [...offlineBaseConvo.messages, offlineUserMsg, botMsg],
+            }
+          : {
+              id: 'convo_' + Date.now(),
+              title: text.slice(0, 24),
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              messages: [offlineUserMsg, botMsg],
+            };
+
+        const finalConversations = offlineBaseConvo
+          ? conversations.map((c) => (c.id === finalConvo.id ? finalConvo : c))
+          : [finalConvo, ...conversations];
+
+        if (!offlineBaseConvo) {
+          setActiveConvoId(finalConvo.id);
+          setActiveConversationId(finalConvo.id);
+        }
 
         setConversations(finalConversations);
         saveStoredConversations(finalConversations);
@@ -2225,47 +2420,89 @@ export default function App() {
     // Krisha transitions into attentive listening mode with user context
     setExpression(userEmotion.sentiment === 'teasing' ? 'playful_smirk' : 'listening_attentive');
 
+    // ---- Krix Learning Mechanism: ordinary conversation teaches too ----
+    // The Agent Core emits USER_MESSAGE for delegated tasks, but the inline
+    // chat path never reached the Learning Orchestrator — so nothing said in
+    // a normal conversation was ever learned. Feed the exact user text into
+    // the SAME intake (same filters, same bounded queue, same deduplication,
+    // no extra model call). The delegated branch returns earlier, so this
+    // cannot double-emit for agent-routed messages.
+    try {
+      agentSystemRef.current?.learningOrchestrator?.enqueueConversation(
+        text,
+        targetConvo.id,
+        'conversation'
+      );
+    } catch (learningErr) {
+      // Learning must never break the conversation.
+      console.warn('Learning intake enqueue failed:', learningErr);
+    }
+
     // Call server Gemini chat API
     // Action Transparency: the request is a real running action — it stays
     // visible until the reply actually arrives (chat often exceeds 5 s).
     activityFeedRef.current?.push('Preparing the response…', 'running', { sticky: true, key: 'chat:reply' });
     try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: targetConvo.messages.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-          // Relevance-based retrieval (Phase 2): only memories useful for this
-          // message go into the prompt, never the whole database.
-          memories: getMemoryService()
-            .recall(text, { limit: 8 })
-            .map((m) => m.content),
-          userName: settings.userName,
-          companionNotes: settings.companionNotes,
-          userLocation: currentActiveLocation || undefined,
-          locationError: locationAcquisitionError || undefined,
-          isExplicitLocationQuery: isLocationQuery,
-          wantsToOpenMaps,
-          useMapsGrounding: Boolean(forceMapsGrounding),
-          languagePreference: settings.languagePreference || 'auto',
-          habitsContext: formatHabitContextForPrompt(habits, calendarEvents),
-          // Persistent Identity Foundation (Step 1): the SAME validated
-          // identity rides every chat request — model/provider switches
-          // cannot replace who Krisha is.
-          identity: getIdentityService().getTransportPayload(),
-          // Learning Mechanism: retrieve relevant learned knowledge and inject
-          // it into the system instruction so the chat model can apply what
-          // Krix has learned in previous conversations. Limited to 3000 chars
-          // by contextFormatter; omitted when no relevant knowledge exists.
-          learnedContext: agentSystemRef.current?.learningOrchestrator
-            ?.buildReasoningContext(text).formatted ?? "",
-        }),
-      });
+      const chatPayload = {
+        messages: targetConvo.messages.map((m) => ({
+          role: m.role,
+          content: m.content,
+        })),
+        // Relevance-based retrieval (Phase 2): only memories useful for this
+        // message go into the prompt, never the whole database.
+        memories: getMemoryService()
+          .recall(text, { limit: 8 })
+          .map((m) => m.content),
+        userName: settings.userName,
+        companionNotes: settings.companionNotes,
+        userLocation: currentActiveLocation || undefined,
+        locationError: locationAcquisitionError || undefined,
+        isExplicitLocationQuery: isLocationQuery,
+        wantsToOpenMaps,
+        useMapsGrounding: Boolean(forceMapsGrounding),
+        languagePreference: settings.languagePreference || 'auto',
+        habitsContext: formatHabitContextForPrompt(habits, calendarEvents),
+        // Persistent Identity Foundation (Step 1): the SAME validated
+        // identity rides every chat request — model/provider switches
+        // cannot replace who Krisha is.
+        identity: getIdentityService().getTransportPayload(),
+        // Learning Mechanism: retrieve relevant learned knowledge and inject
+        // it into the system instruction so the chat model can apply what
+        // Krix has learned in previous conversations. Limited to 3000 chars
+        // by contextFormatter; omitted when no relevant knowledge exists.
+        learnedContext: agentSystemRef.current?.learningOrchestrator
+          ?.buildReasoningContext(text).formatted ?? "",
+      };
 
-      const data = await res.json();
+      // One bounded request with its own deadline. A dead or restarting
+      // server fails fast instead of hanging the turn, and a single retry
+      // covers the "the server restarted under me" case.
+      const postChat = async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), CHAT_REQUEST_TIMEOUT_MS);
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(chatPayload),
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`chat request failed (HTTP ${res.status})`);
+          return await res.json();
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      let data: any;
+      try {
+        data = await postChat();
+      } catch (firstError) {
+        console.warn('Chat request failed — retrying once:', firstError);
+        activityFeedRef.current?.push('Connection hiccup — trying once more…', 'info');
+        data = await postChat();
+      }
+
       const botReply = data.reply || "I'm right here with you.";
       activityFeedRef.current?.resolve('chat:reply');
       activityFeedRef.current?.push('Response ready.', 'success');
@@ -2445,8 +2682,8 @@ export default function App() {
         // Step 5: a failed response is an honest FAILED turn (never completed);
         // the conversation stays intact for the next real exchange.
         if (liveTurnId !== null) getConversationTurnManager().failTurn(liveTurnId);
-        activityFeedRef.current?.push('The response could not be prepared.', 'error', { sticky: true, key: 'chat:error' });
-        const fallbackReply = `I'm right here with you, ${settings.userName || 'you'}. Tell me more.`;
+        activityFeedRef.current?.push('The response failed to arrive — send it again to retry.', 'error', { sticky: true, key: 'chat:error' });
+        const fallbackReply = `I'm right here with you, ${settings.userName || 'you'}, but my model did not answer that one. Send it again and I will pick it up.`;
         const fallbackEmotion = analyzeSentimentAndKeywords(fallbackReply);
 
         const botMsg: Message = {
@@ -2504,6 +2741,24 @@ export default function App() {
   const [wakeWordDetectedAlert, setWakeWordDetectedAlert] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState('');
 
+  // ── Two-command voice session ──────────────────────────────────────────────
+  // One wake word opens a session that accepts two consecutive commands; the
+  // counter lives in the turn manager (content-free), this is only the view.
+  const [voiceSession, setVoiceSession] = useState<VoiceSessionDiagnostics>({
+    state: 'WAKE_WORD_MODE',
+    active: false,
+    sessionId: 0,
+    commandCount: 0,
+    maxCommands: DEFAULT_SESSION_COMMANDS,
+    awaitingCommand: 0,
+    lastCommandAt: 0,
+    completedSessions: 0,
+    lastRefusal: null,
+  });
+  const [returningToWakeWord, setReturningToWakeWord] = useState(false);
+  const voiceSessionWasActiveRef = useRef(false);
+  const returningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Synchronize Krisha speaking state to mute self-triggering
   useEffect(() => {
     wakeWordManager.setKrishaSpeaking(isSpeaking);
@@ -2514,6 +2769,24 @@ export default function App() {
   useEffect(() => {
     sendMessageRef.current = handleSendMessage;
   });
+
+  // Voice session controller — the seam between the wake-word listener and
+  // the conversational turn manager. Created once; `sendCommand` reads the
+  // live ref so it never captures a stale React closure.
+  const voiceSessionControllerRef = useRef<VoiceSessionController | null>(null);
+  useEffect(() => {
+    voiceSessionControllerRef.current = new VoiceSessionController({
+      sendCommand: (text: string) => sendMessageRef.current(text),
+      maxCommands: DEFAULT_SESSION_COMMANDS,
+      turnManager: getConversationTurnManager(),
+      // A command that arrives while a reply is still being generated must
+      // NOT consume a command slot — the chat pipeline would drop it.
+      isBusy: () => isLoadingRef.current,
+    });
+    return () => {
+      voiceSessionControllerRef.current = null;
+    };
+  }, []);
 
   // Handle Wake-Word "Krisha" / "Hey Krisha" detection
   const handleWakeWordDetected = (res: WakeWordResult) => {
@@ -2527,8 +2800,6 @@ export default function App() {
     if (isSpeakingRef.current) {
       getConversationTurnManager().requestBargeIn();
     }
-    // Step 5: open the turn (listening); the command submission below adopts it.
-    getConversationTurnManager().beginTurn('wake_word');
     // 1. Play dual-tone crystal chime
     if (settings.voiceEnabled) {
       playWakeChime();
@@ -2550,10 +2821,13 @@ export default function App() {
       sentiment: 'positive',
     });
 
-    // 4. If a command was spoken after her name:
-    if (res.command && res.command.trim().length > 1) {
-      sendMessageRef.current(res.command.trim());
-    } else {
+    // 4. Open the two-command session and take the command that came with
+    //    the wake word (if any). The controller owns the counter — a new
+    //    wake word always starts a FRESH session.
+    const tookInlineCommand = voiceSessionControllerRef.current?.handleWakeWord(res) ?? false;
+
+    // 5. Only greet when no command arrived with the name.
+    if (!tookInlineCommand) {
       // She was just called by name: "Krisha!" / "Hey Krisha"
       const isHindiMode = settings.languagePreference === 'hi';
       const wakeGreetings = isHindiMode
@@ -2613,17 +2887,15 @@ export default function App() {
       // follow-ups carry real completed speech (never interim noise).
       wakeWordManager.setBargeInEnabled(true);
       wakeWordManager.setFinalTranscriptListener((finalText) => {
-        const mgr = getConversationTurnManager();
-        if (!mgr.canAcceptLiveFollowUp(finalText)) return;
-        const followUpId = mgr.beginTurn('voice_followup');
-        if (followUpId !== null) {
-          sendMessageRef.current(finalText.trim());
-        }
+        voiceSessionControllerRef.current?.handleUtterance(finalText);
       });
     } else {
+      // Manual stop: the listener stops AND any open voice session is closed
+      // cleanly — no half-open session survives the toggle.
       wakeWordManager.stopListening();
       wakeWordManager.setBargeInEnabled(false);
       wakeWordManager.setFinalTranscriptListener(null);
+      voiceSessionControllerRef.current?.stop();
       setWakeWordStatus('idle');
     }
 
@@ -2640,6 +2912,20 @@ export default function App() {
   useEffect(() => {
     proactiveServiceRef.current?.onSettingsChanged();
   }, [settings.proactiveConversations, settings.voiceEnabled, settings.proactiveInactivityMinutes, settings.proactiveMinIntervalHours, settings.proactiveQuietHoursEnabled, settings.proactiveQuietHoursStart, settings.proactiveQuietHoursEnd]);
+
+  // ── Voice session status text (requirement §6) ───────────────────────────
+  // Seven honest states, derived from the session counter, the chat busy flag
+  // and the playback flag — no parallel state machine.
+  const voiceSessionLabel = ((): string | null => {
+    const max = voiceSession.maxCommands || DEFAULT_SESSION_COMMANDS;
+    if (returningToWakeWord) return 'Returning to wake-word mode…';
+    if (!voiceSession.active) return null;
+    const done = voiceSession.commandCount;
+    if (isSpeaking) return 'Krisha is speaking…';
+    if (done >= max) return `Processing command ${max} of ${max}…`;
+    if (isLoading) return `Processing command ${done} of ${max}…`;
+    return `Listening for command ${done + 1} of ${max}…`;
+  })();
 
   return (
     <div
@@ -3007,6 +3293,8 @@ export default function App() {
             wakeWordStatus={wakeWordStatus}
             wakeWordDetected={wakeWordDetectedAlert}
             liveTranscript={liveTranscript}
+            voiceSessionLabel={voiceSessionLabel}
+            voiceSessionActive={voiceSession.active}
             languagePreference={settings.languagePreference || 'auto'}
             onChangeLanguage={(newLang) =>
               handleSaveSettings({
@@ -3187,6 +3475,14 @@ export default function App() {
             setActiveModal(null);
             handleSendMessage("Krisha, let's do our daily habits check-in! How am I doing on my goals today?");
           }}
+        />
+      </ErrorBoundary>
+
+      {/* Reminders & Alarms — offline-first schedule, list, edit, cancel, complete. */}
+      <ErrorBoundary fallbackTitle="Reminders Error" onReset={() => setActiveModal(null)}>
+        <RemindersModal
+          isOpen={activeModal === 'reminders'}
+          onClose={() => setActiveModal(null)}
         />
       </ErrorBoundary>
 

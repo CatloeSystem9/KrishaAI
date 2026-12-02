@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Security Situation Awareness (Phase E.4).
  *
  * A read-only, on-demand view of security-relevant dependency health and
@@ -119,10 +119,13 @@ interface DefenderCache {
   detail: Record<string, unknown>;
   at: number;
   lastCheckAt: number | null;
+  /** Real-time epoch when Defender was FIRST observed unavailable (null =
+   *  not currently unavailable). Drives the >24 h contingency flag. */
+  unhealthySince: number | null;
 }
 
 export class SecuritySituation {
-  private defender: DefenderCache = { state: 'UNKNOWN', detail: { reason: 'never checked — use the explicit rate-limited recheck' }, at: 0, lastCheckAt: null };
+  private defender: DefenderCache = { state: 'UNKNOWN', detail: { reason: 'never checked — use the explicit rate-limited recheck' }, at: 0, lastCheckAt: null, unhealthySince: null };
   private inflightDefender: Promise<void> | null = null;
 
   constructor(private readonly sources: SituationSources) {}
@@ -147,11 +150,7 @@ export class SecuritySituation {
           detail: { health, monitorHealth: h.monitorHealth ?? null, classificationCount: h.classificationCount ?? null, queueDropped: h.queueDropped ?? null },
         };
       }),
-      defender: {
-        state: this.defender.state,
-        detail: { ...this.defender.detail, lastCheckAt: this.defender.lastCheckAt, note: 'availability is only refreshed via the explicit rate-limited check — it is never polled and never assumed' },
-        at: this.defender.at,
-      },
+      defender: this.buildDefenderComponent(),
       e5: this.wrap(() => {
         const s = this.sources.e5Storage();
         const protection = String(s.protection ?? 'unknown').toLowerCase();
@@ -219,11 +218,17 @@ export class SecuritySituation {
       this.defender.lastCheckAt = now;
       this.inflightDefender = this.sources.refreshDefenderAvailability()
         .then((result) => {
+          const stillUnhealthy = !result.available;
           this.defender = {
             state: result.available ? 'OK' : 'DEGRADED',
             detail: { available: result.available, ...(result.detail ?? {}) },
             at: Date.now(),
             lastCheckAt: this.defender.lastCheckAt,
+            // Contingency tracking: when unavailability is FIRST observed,
+            // anchor it; recovery clears it. >24 h raises the hard flag.
+            unhealthySince: stillUnhealthy
+              ? (this.defender.unhealthySince ?? Date.now())
+              : null,
           };
         })
         .catch((err) => {
@@ -232,6 +237,7 @@ export class SecuritySituation {
             detail: { reason: `defender check failed: ${String((err as Error)?.message || err)}` },
             at: Date.now(),
             lastCheckAt: this.defender.lastCheckAt,
+            unhealthySince: this.defender.unhealthySince ?? Date.now(),
           };
         })
         .finally(() => { this.inflightDefender = null; });
@@ -253,5 +259,32 @@ export class SecuritySituation {
         at: Date.now(),
       };
     }
+  }
+
+  /**
+   * Defender contingency component: reports unavailability duration and the
+   * >24 h hard flag. Containment requires a Phase B CONFIRMED_MALWARE fact,
+   * which in practice requires Defender — a prolonged outage degrades the
+   * response chain, and the flag makes that degraded state ACTIONABLE
+   * (operator runbook: restore Defender / verify amServiceEnabled) instead
+   * of silently leaving containment dead.
+   */
+  private buildDefenderComponent(): SituationComponent {
+    const detail: Record<string, unknown> = {
+      ...this.defender.detail,
+      lastCheckAt: this.defender.lastCheckAt,
+      note: 'availability is only refreshed via the explicit rate-limited check — it is never polled and never assumed',
+    };
+    if (this.defender.unhealthySince !== null) {
+      const unavailableForMs = Math.max(0, Date.now() - this.defender.unhealthySince);
+      const hardFlag = unavailableForMs >= 24 * 60 * 60 * 1000;
+      detail.unavailableForMs = unavailableForMs;
+      detail.contingencyFlag = hardFlag;
+      if (hardFlag) {
+        detail.contingencyNote =
+          'Defender has been unavailable for >24 h — source-confirmed classification (and therefore containment) is likely unavailable. Operator runbook: restore Microsoft Defender (amServiceEnabled / real-time protection), then re-run the availability check.';
+      }
+    }
+    return { state: this.defender.state, detail, at: this.defender.at };
   }
 }

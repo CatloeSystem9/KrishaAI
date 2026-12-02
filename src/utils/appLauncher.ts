@@ -803,6 +803,7 @@ export function launchLaptopApp(
         name: app.executableName || app.name,
         protocol: app.protocol,
         asAdmin: options?.asAdmin,
+        requestedByOperator: true, // the user clicked/typed this launch
       }),
     }).catch(() => {
       // Backend bridge is optional; protocol click handles client-side OS launch
@@ -853,8 +854,8 @@ export function launchCustomExecutable(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(
       isPath
-        ? { path: clean, asAdmin }
-        : { name: clean, asAdmin }
+        ? { path: clean, asAdmin, requestedByOperator: true }
+        : { name: clean, asAdmin, requestedByOperator: true } // the user typed this launch
     ),
   }).catch(() => {});
 

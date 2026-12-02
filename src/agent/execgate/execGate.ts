@@ -57,6 +57,12 @@ export interface ExecGateDependencies {
   classify(path: string): Promise<{ classification: string; confidence: string }>;
   /** Check whether the emergency stop is active. */
   isStopActive(): boolean;
+  /**
+   * Operator trust (TOFU): true when the operator previously approved THIS
+   * exact file (path + mtime + size) with "Always allow". Consulted ONLY for
+   * the UNKNOWN classification — malware/suspicious verdicts ignore trust.
+   */
+  isTrusted?(path: string, mtimeMs: number, size: number): boolean;
   /** Get current file identity (stat) for replacement detection. */
   statFile(path: string): Promise<FileIdentity | null>;
   /** Audit sink (E5 chain). */
@@ -136,8 +142,22 @@ export class ExecutionGate {
           const tokenResult = this.validateApprovalToken(input.approvalToken, input.path, identity);
           if (tokenResult !== null) return tokenResult;
         }
+        // Operator trust (TOFU): "Always allow" on a previous approval. Bound
+        // to the exact file identity and consulted ONLY here — a later
+        // SUSPICIOUS/HIGH_CONFIDENCE_THREAT/CONFIRMED_MALWARE verdict on the
+        // same file still gets the full protection below.
+        if (this.deps.isTrusted?.(input.path, identity.mtimeMs, identity.size)) {
+          return this.audit('ALLOW', 'trusted launch — the operator previously approved this exact file with "Always allow"', input, {
+            classification: classification.classification,
+            fileIdentity: identity,
+          });
+        }
         return this.audit('DENY_UNVERIFIED', 'unknown software — policy requires explicit user approval (obtain a launch approval token)', input, {
           classification: classification.classification,
+          // Evidence for the operator approval surface: the raise path binds
+          // the approval token to this exact file identity (fail-closed if
+          // the file changes before the operator answers).
+          fileIdentity: identity,
         });
 
       case 'CLEAN':

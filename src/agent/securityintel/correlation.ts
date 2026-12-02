@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Cross-Event Correlation (Phase E.2).
  *
  * Identifies relationships between NORMALIZED security events using
@@ -50,6 +50,12 @@ export interface CorrelationResult {
   /** Hints for the assessment layer (E.3 decides; correlation never classifies). */
   severityHint: 'INFORMATIONAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   confidenceHint: 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH';
+  /** R8 family clusters only: links incidents sharing the directory. The
+   *  assessment layer SKIPS family-only correlations (a directory is not a
+   *  verified executable subject); the incident layer consumes them. */
+  familyOnly?: boolean;
+  /** Stable family identifier (hash of the normalized directory). */
+  familyKey?: string;
   at: number;
 }
 
@@ -325,6 +331,54 @@ export class CorrelationEngine {
       });
     }
 
+    // R8 — malware FAMILY cluster: multiple DISTINCT suspicious/confirmed
+    // executables sharing a parent directory within the repetition window
+    // (loader + payload + persistence DLL campaigns). Direct evidence: each
+    // member carries its own classification fact. familyOnly: consumed by
+    // the incident layer to LINK per-path incidents (never a standalone
+    // assessment — the directory is not a verified executable subject).
+    {
+      const suspiciousDetections = detections.filter((d) => {
+        const cls = (d.subject.classification ?? '').toUpperCase();
+        return cls === 'CONFIRMED_MALWARE' || cls === 'HIGH_CONFIDENCE_THREAT' || cls === 'SUSPICIOUS';
+      });
+      const byDir = new Map<string, { events: SecurityEvent[]; paths: Set<string> }>();
+      for (const d of suspiciousDetections) {
+        const p = d.subject.executablePath;
+        if (!p) continue;
+        const dir = dirnameOf(p).toLowerCase();
+        if (!dir || dir === '' || dir.length <= 3) continue;
+        const entry = byDir.get(dir) ?? { events: [], paths: new Set<string>() };
+        entry.events.push(d);
+        entry.paths.add(p.toLowerCase());
+        byDir.set(dir, entry);
+      }
+      for (const [dir, entry] of byDir) {
+        if (entry.paths.size < 2) continue;
+        const sorted = entry.events.sort((a, b) => anchorOf(a) - anchorOf(b));
+        const last = sorted[sorted.length - 1];
+        const windowList = sorted.filter((e) => anchorOf(last) - anchorOf(e) <= this.windows.repeatWindowMs);
+        const distinctPaths = new Set(windowList.map((e) => (e.subject.executablePath ?? '').toLowerCase()));
+        if (distinctPaths.size < 2) continue;
+        const anyConfirmed = windowList.some((e) => (e.subject.classification ?? '').toUpperCase() === 'CONFIRMED_MALWARE');
+        results.push({
+          ruleId: 'R8_family_cluster',
+          title: 'Malware family cluster: multiple executables from one directory',
+          description: `${distinctPaths.size} distinct classified executables share the directory "${dir}" within ${this.windows.repeatWindowMs} ms — a multi-stage family pattern. Incidents for these paths are linked (familyKey).`,
+          subject: { executablePath: dir, name: last.subject.name },
+          evidenceEventIds: windowList.slice(-MAX_EVIDENCE_PER_RULE).map((e) => e.id),
+          windowMs: this.windows.repeatWindowMs,
+          directEvidence: true,
+          statisticalOnly: false,
+          severityHint: anyConfirmed ? 'CRITICAL' : 'HIGH',
+          confidenceHint: 'HIGH',
+          familyOnly: true,
+          familyKey: `fam_${createFamilyHash(dir)}`,
+          at: now,
+        });
+      }
+    }
+
     // Deduplicate by rule+subject (one result per rule per subject) and cap.
     const seen = new Set<string>();
     const unique = results.filter((r) => {
@@ -343,6 +397,22 @@ export class CorrelationEngine {
  *  ingestion time otherwise (marked as such by the event's
  *  observedTimestamp flag — rules skip time-less events where ordering
  *  matters, but repetition rules tolerate ingestion-time anchoring). */
+function dirnameOf(p: string): string {
+  const idx = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
+  return idx > 0 ? p.slice(0, idx) : '';
+}
+
+function createFamilyHash(dir: string): string {
+  // Lazy require avoided: correlation.ts is browser-safe, so the hash uses
+  // a simple deterministic digest (FNV-1a) instead of node:crypto.
+  let h = 0x811c9dc5;
+  for (let i = 0; i < dir.length; i++) {
+    h ^= dir.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
 function anchorOf(event: SecurityEvent): number {
   return event.observedTimestamp ? event.observedAt : event.ingestedAt;
 }

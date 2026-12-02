@@ -10,6 +10,7 @@ import {
   Orbit,
   AudioLines,
   CalendarCheck,
+  BellRing,
   Gamepad2,
   Eye,
   ChevronUp,
@@ -514,6 +515,28 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ activeModal, onSelectMod
             )}
           </button>
 
+          {/* 10b. Reminders & Alarms */}
+          <button
+            type="button"
+            id="nav-reminders"
+            title="⏰ Reminders & Alarms"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleNavClick('reminders');
+            }}
+            className={`relative p-3 rounded-2xl transition-all duration-200 ease-out cursor-pointer group hover:scale-105 active:scale-95 transform-gpu pointer-events-auto ${
+              activeModal === 'reminders'
+                ? 'text-blue-200 bg-blue-600/20 border border-blue-500/50 shadow-[0_0_16px_rgba(59,130,246,0.35)] ring-1 ring-blue-400/30'
+                : 'text-slate-400 hover:text-blue-300 hover:bg-blue-950/40 border border-transparent hover:border-blue-500/30 hover:shadow-[0_0_12px_rgba(59,130,246,0.2)]'
+            }`}
+          >
+            <BellRing className="w-5 h-5 transition-transform group-hover:scale-110" />
+            {activeModal === 'reminders' && (
+              <span className="absolute -right-1 top-1/2 -translate-y-1/2 w-1 h-3.5 rounded-full bg-blue-400 shadow-[0_0_8px_#38bdf8]" />
+            )}
+          </button>
+
           {/* 10. Krix Arcade */}
           <button
             type="button"
@@ -721,6 +744,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ activeModal, onSelectMod
             }`}
           >
             <CalendarCheck className="w-4 h-4" />
+          </button>
+
+          <button
+            id="mobile-nav-reminders"
+            title="Reminders & Alarms"
+            onClick={() => onSelectModal(activeModal === 'reminders' ? null : 'reminders')}
+            className={`p-2 rounded-lg text-xs transition-all ${
+              activeModal === 'reminders'
+                ? 'text-blue-300 bg-blue-950/50'
+                : 'text-slate-400 hover:text-blue-300'
+            }`}
+          >
+            <BellRing className="w-4 h-4" />
           </button>
 
           <button

@@ -294,8 +294,14 @@ export class InitiationManager {
 
   /**
    * Put a record on the durable queue for the executor to pick up.
+   *
+   * Public because other server-side subsystems produce initiations too — the
+   * Reminders & Alarms scheduler queues a `kind: 'reminder'` record here when
+   * an alarm is due. Reusing this one queue (instead of a parallel delivery
+   * channel) is what keeps a single handoff, a single retry story and a
+   * single audit trail.
    */
-  private enqueueInitiation(input: {
+  public enqueueInitiation(input: {
     source: InitiationSource;
     kind: string;
     action: InitiationRecord['action'];

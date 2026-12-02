@@ -59,6 +59,10 @@ import {
 import type { KrishaIdentity } from "./src/agent/identity/index";
 // Step 1 Background Runtime — graceful termination (Ctrl+C / service stop).
 import { installGracefulShutdown } from "./src/server/runtimeShutdown";
+// Learned context arrives from the client and is therefore UNTRUSTED: it is
+// validated, stripped of marker/override text and re-rendered with
+// server-generated markers before it can reach a system instruction.
+import { sanitizeLearnedContext } from "./src/server/learnedContext";
 // Screen Privacy Firewall (SPF) — mandatory, fail-closed boundary between
 // screen observation and every external transmission (EP-1..EP-9 below).
 import { spfFirewall, spfAuditLog, spfScreenItem } from "./src/agent/spf/index";
@@ -140,12 +144,36 @@ import {
 import { IncidentStore, IncidentOrchestrator } from "./src/agent/incidents/index";
 // Initiation Subsystem — autonomous start (Scheduler + Event Triggers + Boot Resume)
 import { InitiationManager } from "./src/agent/initiation/index";
+// Reminders & Alarms — deterministic parser, durable store, server-side clock.
+// The store and the scheduler are server-only (`fs` / `path`), so they are
+// imported directly rather than through the browser-safe barrel.
+import {
+  parseReminderRequest,
+  getSystemTimeZone,
+  normalizeTimeZone,
+} from "./src/agent/reminders/index";
+import { ReminderStore } from "./src/agent/reminders/reminderStore";
+import { ReminderScheduler } from "./src/agent/reminders/reminderScheduler";
+import type { Reminder, ReminderRecurrence, ReminderSource } from "./src/agent/reminders/reminderTypes";
 
 const spfOutboundGuard = installSpfOutboundGuard(spfFirewall);
 
 // Phase E.1 — unified security event intelligence over EXISTING metadata.
 // Bounded ring (2000), dedup window, provenance-preserving, metadata-only.
 const securityIntel = new SecurityEventIntel({ capacity: 2000 });
+// Boot-time replay: after a restart the intel ring is empty, so the
+// correlation/assessment context would be blind. Replaying the last 500
+// audit records (security kinds only, original timestamps, audit-replay
+// provenance) restores the recent context; staleness rules apply to
+// replayed evidence exactly as to live evidence. Bounded read; failure to
+// replay degrades silently (missing telemetry is never safety).
+try {
+  const froot = getStorageInfo().root;
+  if (froot) {
+    const replayed = securityIntel.replayFromAuditFile(path.join(froot, "audit", "server-audit.jsonl"), 500);
+    if (replayed > 0) console.log(`[Phase E/F] audit replay: ${replayed} security records restored into the intelligence context`);
+  }
+} catch { /* replay is best-effort - never breaks boot */ }
 // Forward reference: the Phase F orchestrator is constructed after the
 // subsystems it coordinates; the audit tap below drives it event-driven.
 let incidentOrchestratorRef: { scheduleProcessing(): void; sweepStopTransition(): void } | null = null;
@@ -208,6 +236,48 @@ const malwareEngine = new DetectionEngine({
   },
 });
 
+// Trusted launches (operator TOFU list): apps the operator approved with
+// "Always allow" launch without re-approval — this is what lets Krix open
+// the operator's everyday apps BY HERSELF with zero per-launch clicks while
+// keeping the human decision exactly once per app. Entries are bound to the
+// exact file identity (path + mtime + size): an updated or replaced
+// executable drops out of trust automatically and asks again. The gate
+// consults this list ONLY for the UNKNOWN classification — malware and
+// suspicious verdicts keep their full protection regardless of trust.
+const TRUSTED_LAUNCHES_FILE = path.join(process.cwd(), ".krisha", "trusted-launches.json");
+interface TrustedLaunch {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  name: string;
+  addedAt: number;
+  addedVia: string;
+}
+const TRUSTED_LAUNCHES_MAX = 200;
+const trustedLaunches = new Map<string, TrustedLaunch>(); // key: lower-cased path
+try {
+  if (fs.existsSync(TRUSTED_LAUNCHES_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(TRUSTED_LAUNCHES_FILE, "utf8")) as TrustedLaunch[];
+    for (const t of parsed.slice(0, TRUSTED_LAUNCHES_MAX)) {
+      if (t && typeof t.path === "string") trustedLaunches.set(t.path.toLowerCase(), t);
+    }
+  }
+} catch {
+  /* corrupt store — start empty; fail-safe = apps simply ask again */
+}
+function persistTrustedLaunches(): void {
+  try {
+    fs.mkdirSync(path.dirname(TRUSTED_LAUNCHES_FILE), { recursive: true });
+    fs.writeFileSync(TRUSTED_LAUNCHES_FILE, JSON.stringify([...trustedLaunches.values()], null, 2), "utf8");
+  } catch (err) {
+    console.warn("[trusted-launches] persist failed:", err);
+  }
+}
+function isTrustedLaunch(p: string, mtimeMs: number, size: number): boolean {
+  const t = trustedLaunches.get(String(p).toLowerCase());
+  return Boolean(t && t.mtimeMs === mtimeMs && t.size === size);
+}
+
 // Phase C — execution gate singleton: centralized Krisha-managed launch
 // decision. Blocks confirmed malware non-overridably; requires approval for
 // suspicious/unknown software; fail-closed when the detection engine is
@@ -218,6 +288,7 @@ const executionGate = new ExecutionGate({
     return { classification: record.classification, confidence: record.confidence };
   },
   isStopActive: () => stopKind() !== "INACTIVE",
+  isTrusted: (p, mtimeMs, size) => isTrustedLaunch(p, mtimeMs, size),
   statFile: async (p) => {
     try {
       const s = await fs.promises.stat(p);
@@ -367,7 +438,12 @@ incidentOrchestratorRef = incidentOrchestrator;
 // runs in the browser. `initiationClients` holds the open SSE connections that
 // receive queued initiations as soon as they are produced.
 const initiationClients = new Set<{ write: (chunk: string) => void; close: () => void }>();
+// KRISHA_INITIATION_DIR relocates the initiation subsystem's durable files.
+// It exists ONLY as a test/CI affordance (like KRISHA_PORT) so a spawned
+// server never writes into the user's real `.krisha/` state.
+const initiationStorageDir = process.env.KRISHA_INITIATION_DIR || undefined;
 const initiationManager = new InitiationManager({
+  ...(initiationStorageDir ? { storageDir: initiationStorageDir } : {}),
   processMonitor,
   audit: (event) => auditAndIngest(event, "initiation-subsystem"),
   onRecordQueued: (record) => {
@@ -479,6 +555,11 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   // Content generation runs ONE bounded text-only model call, then writes the
   // local file — same permission as the other office writes.
   "/api/office/generate": { permission: "filesystem.write", stopBlock: true, rate: { group: "office", limit: 20, windowMs: 60_000 } },
+  // Revoking launch trust changes launch authority — application.launch, stop-blocked, audited.
+  "/api/app/trusted/revoke": { permission: "application.launch", stopBlock: true, rate: { group: "app", limit: 20, windowMs: 60_000 } },
+  // Code review is read-only on disk + one bounded model call (or fully
+  // offline heuristics). filesystem.read rides the operator baseline.
+  "/api/code/review": { permission: "filesystem.read", stopBlock: true, rate: { group: "code-review", limit: 10, windowMs: 60_000 } },
   "/api/fs/create": { permission: "filesystem.write", stopBlock: true, rate: { group: "fs", limit: 60, windowMs: 60_000 } },
   "/api/fs/rename": { permission: "filesystem.write", stopBlock: true, rate: { group: "fs", limit: 60, windowMs: 60_000 } },
   "/api/fs/copy": { permission: "filesystem.write", stopBlock: true, rate: { group: "fs", limit: 60, windowMs: 60_000 } },
@@ -1824,17 +1905,20 @@ app.post("/api/chat", async (req, res) => {
     const resolvedIdentity = resolveRequestIdentity(identity);
     const identityPromptBlock = renderIdentityPromptBlock(resolvedIdentity.identity);
 
-    // Learning Mechanism: inject retrieved knowledge into the system instruction
-    // when the client supplies learnedContext (formatted by LearningOrchestrator).
-    // Capped at 3000 chars server-side as a safety net (contextFormatter already
-    // caps at 3000 on the client, so this is defence-in-depth only).
-    const sanitizedLearnedContext =
-      typeof learnedContext === "string" && learnedContext.trim().length > 0
-        ? learnedContext.trim().slice(0, 3000)
-        : "";
-    const learnedContextDirective = sanitizedLearnedContext
-      ? `\n\n[KRIX ACQUIRED KNOWLEDGE — apply this when relevant; never invent or contradict it]:\n${sanitizedLearnedContext}`
-      : "";
+    // Learning Mechanism: inject retrieved knowledge into the system
+    // instruction. The payload comes from the client and is therefore
+    // UNTRUSTED: it is validated, stripped of marker/override text, capped and
+    // re-rendered with server-generated markers before it can be read as an
+    // instruction. A malformed or hostile payload is dropped entirely.
+    const sanitizedLearned = sanitizeLearnedContext(learnedContext);
+    if (sanitizedLearned.reason !== 'empty' && sanitizedLearned.reason !== 'ok') {
+      console.warn(`[learned-context] ${sanitizedLearned.reason} — client payload rejected`);
+    } else if (sanitizedLearned.entries.length > 0) {
+      console.log(
+        `[learned-context] injected ${sanitizedLearned.entries.length} learned entr${sanitizedLearned.entries.length === 1 ? 'y' : 'ies'} (${sanitizedLearned.text.length} chars) into the system instruction`
+      );
+    }
+    const learnedContextDirective = sanitizedLearned.text;
 
     const systemInstruction = buildChatSystemInstruction({
       identityPromptBlock,
@@ -2425,11 +2509,20 @@ function extractHeuristicFacts(userMessage: string): string[] {
     }
   }
 
-  // Pattern: Pet
-  const petMatch = text.match(/(?:i have a|my)\s+(dog|cat|pet|puppy|kitten)\s+(?:named|called)?\s*([a-zA-Z]+)?/i);
+  // Pattern: Pet — a pet NAME is only taken when it is EXPLICITLY introduced
+  // ("named Milo" / "called Bruno"). Any other word that follows the animal
+  // ("died", "is", "was", "sleeping") describes an event, never a name, so
+  // "My cat died." must not become "Has a cat named died".
+  const petMatch = text.match(/(?:i have a|my)\s+(dog|cat|pet|puppy|kitten)\b/i);
   if (petMatch) {
     const petType = petMatch[1];
-    const petName = petMatch[2];
+    // Scope the name search to the pet's own clause so a later sentence
+    // cannot donate its name to this animal.
+    const petClause = text.slice(petMatch.index ?? 0).split(/[.!?;\n]/)[0] ?? "";
+    const nameMatch = petClause.match(
+      /\b(?:named|called)\s+["'“]?([A-Za-z][A-Za-z'\-]{0,30})["'”]?/i
+    );
+    const petName = nameMatch ? nameMatch[1].trim() : undefined;
     facts.push(petName ? `Has a ${petType} named ${petName}` : `Has a ${petType}`);
   }
 
@@ -4093,6 +4186,118 @@ app.post('/api/office/presentation/create', (req, res) =>
   }))
 );
 
+// ---- Code review: bug hunting in real code files ----
+// Two honest modes: 'model' (the code is secret-masked line-preservingly and
+// sent as a bounded text-only call — like office generation, online content
+// acquisition) and 'heuristic' (fully offline deterministic scan). The caller
+// is always told which mode ran. Bounded: file count, per-file bytes, call
+// count — nothing unbounded enters memory (8 GB doctrine).
+import * as codeReview from './codeReview';
+
+app.post('/api/code/review', (req, res) =>
+  fsResult(res, async () => {
+    const rawPath = String(req.body?.path ?? '').trim();
+    if (!rawPath) throw new Error("A path (code file or folder) is required — e.g. 'src/agent' or 'server.ts'");
+    const mode = req.body?.mode === 'model' || req.body?.mode === 'heuristic' ? req.body.mode : 'auto';
+    const focus = typeof req.body?.focus === 'string' ? req.body.focus.slice(0, 300) : undefined;
+
+    const { files, truncated } = codeReview.collectCodeFiles(rawPath);
+    const skipped: Array<{ file: string; reason: string }> = [];
+    const payloads: Array<{ file: string; masked: string; lineCount: number }> = [];
+    let heuristicFindings: codeReview.ReviewFinding[] = [];
+    let totalBytes = 0;
+
+    for (const file of files) {
+      try {
+        const stat = fs.statSync(file);
+        const size = stat.size;
+        const fh = fs.openSync(file, 'r');
+        const buf = Buffer.alloc(Math.min(size, codeReview.CODE_REVIEW_LIMITS.MAX_FILE_BYTES));
+        fs.readSync(fh, buf, 0, buf.length, 0);
+        fs.closeSync(fh);
+        const content = buf.toString('utf8');
+        if (size > codeReview.CODE_REVIEW_LIMITS.MAX_FILE_BYTES) {
+          skipped.push({ file, reason: `reviewed the first ${Math.round(codeReview.CODE_REVIEW_LIMITS.MAX_FILE_BYTES / 1024)} KB of ${(size / 1024).toFixed(0)} KB` });
+        }
+        totalBytes += buf.length;
+        if (totalBytes > codeReview.CODE_REVIEW_LIMITS.MAX_TOTAL_BYTES) {
+          skipped.push({ file, reason: 'total review budget reached' });
+          continue;
+        }
+        heuristicFindings = heuristicFindings.concat(codeReview.heuristicScanFile(file, content));
+        const { masked } = codeReview.maskCodeSecrets(content);
+        payloads.push({ file, masked, lineCount: content.split('\n').length });
+      } catch (readErr: any) {
+        skipped.push({ file, reason: `unreadable: ${String(readErr?.message || readErr).slice(0, 80)}` });
+        continue;
+      }
+    }
+
+    const useModel = (mode === 'model' || mode === 'auto') && Boolean(process.env.GEMINI_API_KEY);
+    let findings: codeReview.ReviewFinding[] = [];
+
+    if (useModel) {
+      // Chunk files into bounded model calls (≤3 files or ≤40 KB per call).
+      const chunks: Array<typeof payloads> = [];
+      let current: typeof payloads = [];
+      let currentChars = 0;
+      for (const p of payloads) {
+        if (current.length >= 3 || currentChars + p.masked.length > codeReview.CODE_REVIEW_LIMITS.MAX_CHARS_PER_CALL) {
+          if (current.length > 0) chunks.push(current);
+          current = [];
+          currentChars = 0;
+        }
+        current.push(p);
+        currentChars += p.masked.length;
+      }
+      if (current.length > 0) chunks.push(current);
+
+      const ai = getGenAI();
+      const callChunks = chunks.slice(0, codeReview.CODE_REVIEW_LIMITS.MAX_CALLS);
+      if (chunks.length > codeReview.CODE_REVIEW_LIMITS.MAX_CALLS) {
+        skipped.push({ file: rawPath, reason: `review capped at ${codeReview.CODE_REVIEW_LIMITS.MAX_CALLS} model calls — remaining files not reviewed` });
+      }
+      const allModel: codeReview.ReviewFinding[] = [];
+      for (const chunk of callChunks) {
+        const expected = chunk.map((p) => p.file);
+        const lineCounts: Record<string, number> = {};
+        for (const p of chunk) lineCounts[path.basename(p.file)] = p.lineCount;
+        const codeBlock = chunk.map((p) => codeReview.buildModelPayload(p.file, p.masked)).join('\n\n');
+        const gen = await generateContentWithFallback(ai, {
+          contents: [{
+            role: 'user',
+            parts: [{ text: `Review this code for real bugs and issues.\n\n${codeBlock}` }],
+          }],
+          systemInstruction:
+            `You are a precise, skeptical code reviewer. Report only REAL issues you can point at — no style lectures, no speculation. ` +
+            (focus ? `The operator asked to focus on: ${focus}. ` : '') +
+            `Reply with STRICT JSON only, no markdown fences: {"findings": [{"file": string (exactly one of: ${expected.map((f) => path.basename(f)).join(', ')}), "line": number (from the provided line numbers), "severity": "bug"|"warning"|"smell", "title": string (max 120 chars), "detail": string (max 400 chars, cite the specific code), "fix": string (max 300 chars, concrete)]}}. ` +
+            `Severity: bug = incorrect behavior/crash/security, warning = likely problem, smell = maintainability. If the code is clean, return {"findings": []}.`,
+          temperature: 0.3,
+          responseMimeType: 'application/json',
+        });
+        allModel.push(...codeReview.parseModelFindings(gen.text, expected, lineCounts));
+      }
+      findings = codeReview.aggregateFindings([...allModel, ...heuristicFindings]);
+      const reviewed = { mode: 'model' as const, path: rawPath, filesReviewed: payloads.map((p) => p.file), skipped, findings, counts: countSev(findings), truncated };
+      return { ...reviewed, summary: codeReview.summarizeReview(reviewed) };
+    }
+
+    // Heuristic (offline) mode.
+    findings = codeReview.aggregateFindings(heuristicFindings);
+    const reviewed = { mode: 'heuristic' as const, path: rawPath, filesReviewed: payloads.map((p) => p.file), skipped, findings, counts: countSev(findings), truncated };
+    return { ...reviewed, summary: codeReview.summarizeReview(reviewed) };
+
+    function countSev(list: codeReview.ReviewFinding[]) {
+      return {
+        bugs: list.filter((f) => f.severity === 'bug').length,
+        warnings: list.filter((f) => f.severity === 'warning').length,
+        smells: list.filter((f) => f.severity === 'smell').length,
+      };
+    }
+  })
+);
+
 // ---- Office content generation (research tie-in) ----
 // "Create a presentation about X" / "spreadsheet of Y": the MODEL drafts the
 // STRUCTURE as strict JSON (text-only call — no screenshots, no files
@@ -4144,6 +4349,20 @@ app.post('/api/office/generate', async (req, res) => {
     officeGenTimestamps.push(now);
 
     const ai = getGenAI();
+    // Learned knowledge for THIS generation (client-supplied → validated and
+    // re-rendered with server-generated markers before it can reach the model).
+    const sanitizedLearned = sanitizeLearnedContext(
+      req.body?.learnedContext,
+      'use it as factual reference where it is relevant; never contradict it'
+    );
+    if (sanitizedLearned.reason !== 'empty' && sanitizedLearned.reason !== 'ok') {
+      console.warn(`[office/generate] ${sanitizedLearned.reason} — client learned context rejected`);
+    } else if (sanitizedLearned.entries.length > 0) {
+      console.log(
+        `[office/generate] injected ${sanitizedLearned.entries.length} learned entr${sanitizedLearned.entries.length === 1 ? 'y' : 'ies'} (${sanitizedLearned.text.length} chars) into the generation instruction`
+      );
+    }
+    const learnedRef = sanitizedLearned.text;
     let result: office.OfficeWriteResult;
     if (kind === 'presentation') {
       const requestedSlides = Math.min(Math.max(3, Number(req.body?.slides) || 6), 12);
@@ -4155,6 +4374,7 @@ app.post('/api/office/generate', async (req, res) => {
         systemInstruction:
           `You draft presentation slide content. Reply with STRICT JSON only, no markdown fences: ` +
           `{"title": string (max 100 chars), "slides": [{"title": string (max 120 chars), "bullets": string[] (3-6 bullets, each max 140 chars, concrete and factual), "notes": string (optional speaker notes, max 400 chars)}]}. ` +
+          learnedRef +
           `Exactly ${requestedSlides} slides. No preamble, no explanation — JSON only.`,
         temperature: 0.7,
         responseMimeType: "application/json",
@@ -4188,6 +4408,7 @@ app.post('/api/office/generate', async (req, res) => {
           `You draft spreadsheet data. Reply with STRICT JSON only, no markdown fences: ` +
           `{"columns": string[] (max 8 short column headers), "rows": array of rows, each an array matching the columns ` +
           `(values as plain strings or numbers, no units in number cells, max 120 chars per cell)}. ` +
+          learnedRef +
           `Generate exactly ${requestedRows} data rows of accurate, useful content. No preamble — JSON only.` +
           (columnsInput && columnsInput.length > 0 ? ` Use EXACTLY these columns in this order: ${columnsInput.join(" | ")}.` : ""),
         temperature: 0.6,
@@ -4471,6 +4692,7 @@ app.get("/api/security/incidents", (req, res) => {
         assessmentCount: inc.assessments.length,
         responseCount: inc.responses.length,
         pendingOperatorDecision: inc.pendingOperatorDecision,
+        familyKey: inc.familyKey,
         containmentOutcome: inc.containmentOutcome,
         finalOutcome: inc.finalOutcome,
         lastTransition: inc.transitions[inc.transitions.length - 1] ?? null,
@@ -4539,45 +4761,63 @@ app.post('/api/app/discover', (req, res) =>
 );
 app.post('/api/app/launch', (req, res) =>
   fsResult(res, async () => {
+    const raiseLaunchApproval = async (decision: any, operatorRequested: boolean): Promise<{ launched: string; target: string }> => {
+      // Phase C: the execution gate asked for an operator decision. Raise it on
+      // the unified approval surface so it can be answered from the Windows
+      // toast as well as the browser — and so confidence-gated autonomy can
+      // act on it if the operator is away and this action type is proven safe.
+      // DENY_UNVERIFIED (unknown software) is only elevated when the launch
+      // came from an EXPLICIT operator request — the gate's "never silently
+      // launch unknown software" policy is otherwise preserved.
+      const identity = decision.fileIdentity ?? {};
+      const launchName = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      const request = await approvalRegistry.raise({
+        actionType: 'exec_launch',
+        title: operatorRequested ? 'Launch this app? (you asked for it)' : 'Launch needs your approval',
+        detail: String(decision.reason ?? 'the execution gate requires approval').slice(0, 400),
+        risk: decision.classification === 'HIGH_CONFIDENCE_THREAT' ? 'high' : 'medium',
+        backend: {
+          kind: 'execgate',
+          ref: String(identity.path ?? ''),
+          extra: {
+            path: identity.path,
+            mtimeMs: identity.mtimeMs,
+            size: identity.size,
+            classification: decision.classification,
+            // The post-approval retry re-launches by NAME (Start-Menu
+            // shortcuts are .lnk files — appLaunchByPath cannot run them).
+            name: launchName,
+          },
+        },
+      });
+      const view = approvalRegistry.list().find((r) => r.id === request.id);
+      if (request.state === 'auto_approved' && view?.issuedToken) {
+        // The confidence gate approved it while the operator was away.
+        if (launchName) return sys.appLaunchByName(launchName, view.issuedToken);
+        return sys.appLaunchByPath(String(identity.path), view.issuedToken);
+      }
+      const error = new Error(
+        `Execution gate: approval required — request ${request.id} (answer it in Krisha or the Action Center toast)`
+      );
+      (error as any).approvalRequestId = request.id;
+      (error as any).approvalRequest = view;
+      throw error;
+    };
+
     try {
       return req.body?.path
         ? await sys.appLaunchByPath(String(req.body.path), req.body?.approvalToken)
         : await sys.appLaunchByName(String(req.body?.name ?? ''), req.body?.approvalToken, typeof req.body?.protocol === 'string' ? req.body.protocol : undefined);
     } catch (err: any) {
-      // Phase C: the execution gate asked for an operator decision. Raise it on
-      // the unified approval surface so it can be answered from the Windows
-      // toast as well as the browser — and so confidence-gated autonomy can
-      // act on it if the operator is away and this action type is proven safe.
       const decision = err?.execGateDecision;
       if (decision?.decision === 'REQUIRE_USER_APPROVAL') {
-        const identity = decision.fileIdentity ?? {};
-        const request = await approvalRegistry.raise({
-          actionType: 'exec_launch',
-          title: 'Launch needs your approval',
-          detail: String(decision.reason ?? 'the execution gate requires approval').slice(0, 400),
-          risk: decision.classification === 'HIGH_CONFIDENCE_THREAT' ? 'high' : 'medium',
-          backend: {
-            kind: 'execgate',
-            ref: String(identity.path ?? ''),
-            extra: {
-              path: identity.path,
-              mtimeMs: identity.mtimeMs,
-              size: identity.size,
-              classification: decision.classification,
-            },
-          },
-        });
-        const view = approvalRegistry.list().find((r) => r.id === request.id);
-        if (request.state === 'auto_approved' && view?.issuedToken) {
-          // The confidence gate approved it while the operator was away.
-          return sys.appLaunchByPath(String(identity.path), view.issuedToken);
-        }
-        const error = new Error(
-          `Execution gate: approval required — request ${request.id} (answer it in Krisha or the Action Center toast)`
-        );
-        (error as any).approvalRequestId = request.id;
-        (error as any).approvalRequest = view;
-        throw error;
+        return raiseLaunchApproval(decision, req.body?.requestedByOperator === true);
+      }
+      // Explicit operator request for an app the gate cannot vouch for
+      // (e.g. a Start-Menu shortcut — .lnk files always classify UNKNOWN):
+      // surface it for one approval instead of failing silently.
+      if (decision?.decision === 'DENY_UNVERIFIED' && req.body?.requestedByOperator === true) {
+        return raiseLaunchApproval(decision, true);
       }
       throw err;
     }
@@ -4839,6 +5079,289 @@ app.post('/api/initiation/watch', (req, res) => {
 // Diagnostics: the full queue, newest first.
 app.get('/api/initiation/queue', (req, res) => {
   res.json({ records: initiationManager.queue.list(), stats: initiationManager.queue.stats() });
+});
+
+// ---- Reminders & Alarms ----
+// The server owns the schedule: it is the only half that keeps time while the
+// browser is closed. A due reminder is handed to the browser over the EXISTING
+// initiation queue + SSE channel — one delivery path, one retry story, one
+// audit trail — and the browser is what actually shows the alarm.
+//
+// The store is durable (`.krisha/reminders.json`, atomic writes), so a pending
+// reminder survives a restart of the app, the server and the machine.
+//
+// KRISHA_REMINDER_STORE (file path) and KRISHA_REMINDER_HEARTBEAT_MS exist
+// ONLY as test/CI affordances: they let a spawned server keep its reminder
+// state and its heartbeat in a temporary directory.
+const reminderStore = new ReminderStore({
+  ...(process.env.KRISHA_REMINDER_STORE ? { storagePath: process.env.KRISHA_REMINDER_STORE } : {}),
+  audit: (event) => auditAndIngest(event, 'reminders'),
+});
+const reminderScheduler = new ReminderScheduler({
+  store: reminderStore,
+  ...(process.env.KRISHA_REMINDER_HEARTBEAT_MS
+    ? { heartbeatIntervalMs: Number(process.env.KRISHA_REMINDER_HEARTBEAT_MS) }
+    : {}),
+  onReminderDue: async (reminder) => {
+    const record = initiationManager.enqueueInitiation({
+      source: 'reminder',
+      kind: 'reminder',
+      action: 'notify',
+      title: reminder.title,
+      message: reminder.missed
+        ? `This one is late — you asked to be reminded: ${reminder.title}`
+        : `Reminder: ${reminder.title}`,
+      // The full reminder travels with the record so the browser can show the
+      // alarm (and let the user complete it) without a second round-trip.
+      payload: { reminder },
+      dedupeKey: `reminder:${reminder.id}`,
+    });
+    return record
+      ? { success: true, message: `Queued for delivery (${record.id})` }
+      : { success: false, message: 'Could not queue the reminder' };
+  },
+  audit: (event) => auditAndIngest(event, 'reminders'),
+});
+reminderScheduler.start();
+
+const REMINDER_RECURRENCES: ReminderRecurrence[] = ['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly'];
+const REMINDER_SOURCES: ReminderSource[] = ['chat', 'voice', 'ui', 'api'];
+
+/**
+ * Find the reminder a cancel/complete/update request refers to.
+ *
+ * A numeric target ("cancel reminder 3") is a 1-based position in the pending
+ * list; a textual target ("cancel the dentist one") is matched against the
+ * titles. Returns null when nothing matches — the caller must then say so
+ * instead of guessing.
+ */
+function resolveReminderTarget(parsed: { targetId?: string; targetText?: string }): Reminder | null {
+  const pending = reminderStore.pending();
+
+  if (parsed.targetId) {
+    const raw = parsed.targetId.trim();
+    // An exact id wins over a position.
+    const byId = reminderStore.get(raw);
+    if (byId) return byId;
+    const position = parseInt(raw, 10);
+    if (Number.isFinite(position) && position >= 1 && position <= pending.length) {
+      return pending[position - 1];
+    }
+  }
+
+  if (parsed.targetText) {
+    const needle = parsed.targetText.trim().toLowerCase();
+    if (!needle) return null;
+    const inPending = pending.find((r) => r.title.toLowerCase().includes(needle));
+    if (inPending) return inPending;
+    const anywhere = reminderStore.list().find((r) => r.title.toLowerCase().includes(needle));
+    if (anywhere) return anywhere;
+  }
+
+  return null;
+}
+
+// Every reminder, pending first.
+app.get('/api/reminders', (req, res) => {
+  try {
+    res.json({ reminders: reminderStore.list(), stats: reminderStore.stats() });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load reminders' });
+  }
+});
+
+// Status / diagnostics.
+app.get('/api/reminders/status', (req, res) => {
+  try {
+    res.json({
+      stats: reminderStore.stats(),
+      storagePath: reminderStore.getStoragePath(),
+      schedulerRunning: reminderScheduler.isRunning(),
+      serverTimeZone: getSystemTimeZone(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to read reminder status' });
+  }
+});
+
+// Parse a natural-language request WITHOUT storing anything (used by the UI
+// preview and by tests).
+app.post('/api/reminders/parse', (req, res) => {
+  try {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const timezone = normalizeTimeZone(req.body?.timezone || getSystemTimeZone());
+    if (!text.trim()) return res.status(400).json({ error: 'text is required' });
+    res.json({ parsed: parseReminderRequest(text, { timezone }) });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to parse reminder request' });
+  }
+});
+
+// Create a reminder — from natural language or from structured fields.
+app.post('/api/reminders', (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const timezone = normalizeTimeZone(body.timezone || getSystemTimeZone());
+    const source: ReminderSource = REMINDER_SOURCES.includes(body.source) ? body.source : 'api';
+
+    // ---- Natural-language request -------------------------------------
+    if (typeof body.text === 'string' && body.text.trim()) {
+      const parsed = parseReminderRequest(body.text, { timezone });
+
+      if (parsed.kind === 'list') {
+        return res.json({ status: 'list', reminders: reminderStore.list(), stats: reminderStore.stats() });
+      }
+
+      if (parsed.kind === 'cancel' || parsed.kind === 'complete' || parsed.kind === 'update') {
+        const target = resolveReminderTarget(parsed);
+        if (!target) {
+          return res.json({
+            status: 'clarification',
+            clarification: `I could not find that reminder. You have ${reminderStore.pending().length} pending reminder(s).`,
+          });
+        }
+        if (parsed.kind === 'cancel') {
+          return res.json({ status: 'cancelled', reminder: reminderStore.cancelReminder(target.id) });
+        }
+        if (parsed.kind === 'complete') {
+          return res.json({ status: 'completed', reminder: reminderStore.completeReminder(target.id) });
+        }
+        // 'update' without a new time is a clarification — never a guess.
+        if (typeof parsed.fireAt !== 'number') {
+          return res.json({
+            status: 'clarification',
+            clarification: `What new time should "${target.title}" be set to?`,
+            reminder: target,
+          });
+        }
+        const updated = reminderStore.update(target.id, {
+          fireAt: parsed.fireAt,
+          timezone: parsed.timezone || target.timezone,
+          ...(parsed.recurrence ? { recurrence: parsed.recurrence } : {}),
+          ...(parsed.weekdays ? { weekdays: parsed.weekdays } : {}),
+          ...(parsed.title ? { title: parsed.title } : {}),
+        });
+        return res.json({ status: 'updated', reminder: updated });
+      }
+
+      if (parsed.clarification) {
+        // Ambiguous time -> ask. Never silently pick 09:00.
+        return res.json({
+          status: 'clarification',
+          clarification: parsed.clarification,
+          title: parsed.title,
+          timezone: parsed.timezone || timezone,
+        });
+      }
+
+      if (typeof parsed.fireAt !== 'number') {
+        return res.json({ status: 'clarification', clarification: 'When should I remind you?' });
+      }
+
+      const created = reminderStore.add({
+        title: parsed.title || 'Reminder',
+        fireAt: parsed.fireAt,
+        timezone: parsed.timezone || timezone,
+        recurrence: parsed.recurrence ?? 'none',
+        ...(parsed.weekdays ? { weekdays: parsed.weekdays } : {}),
+        source,
+        sourceText: parsed.sourceText || body.text,
+      });
+      return res.json({ status: 'created', reminder: created });
+    }
+
+    // ---- Structured request -------------------------------------------
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const fireAt = Number(body.fireAt);
+    if (!title) return res.status(400).json({ error: 'title is required' });
+    if (!Number.isFinite(fireAt)) return res.status(400).json({ error: 'fireAt (epoch ms) is required' });
+
+    const recurrence: ReminderRecurrence = REMINDER_RECURRENCES.includes(body.recurrence)
+      ? body.recurrence
+      : 'none';
+    const weekdays = Array.isArray(body.weekdays)
+      ? body.weekdays.filter((d: unknown): d is number => typeof d === 'number' && d >= 0 && d <= 6)
+      : undefined;
+
+    const created = reminderStore.add({
+      title,
+      fireAt,
+      timezone,
+      recurrence,
+      ...(weekdays && weekdays.length ? { weekdays } : {}),
+      ...(typeof body.notes === 'string' && body.notes ? { notes: body.notes } : {}),
+      source,
+      ...(typeof body.sourceText === 'string' ? { sourceText: body.sourceText } : {}),
+    });
+    res.json({ status: 'created', reminder: created });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to create the reminder' });
+  }
+});
+
+// Edit a reminder (time, text, recurrence).
+app.patch('/api/reminders/:id', (req, res) => {
+  try {
+    const existing = reminderStore.get(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Reminder not found' });
+
+    const body = req.body ?? {};
+    const updates: Partial<Reminder> = {};
+
+    if (typeof body.title === 'string' && body.title.trim()) updates.title = body.title.trim();
+    if (typeof body.notes === 'string') updates.notes = body.notes;
+    if (body.fireAt !== undefined) {
+      const fireAt = Number(body.fireAt);
+      if (!Number.isFinite(fireAt)) return res.status(400).json({ error: 'fireAt must be epoch milliseconds' });
+      updates.fireAt = fireAt;
+    }
+    if (typeof body.timezone === 'string') updates.timezone = normalizeTimeZone(body.timezone);
+    if (body.recurrence !== undefined && REMINDER_RECURRENCES.includes(body.recurrence)) {
+      updates.recurrence = body.recurrence;
+    }
+    if (Array.isArray(body.weekdays)) {
+      updates.weekdays = body.weekdays.filter((d: unknown): d is number => typeof d === 'number' && d >= 0 && d <= 6);
+    }
+
+    const updated = reminderStore.update(req.params.id, updates);
+    if (!updated) return res.status(400).json({ error: 'Nothing to update' });
+    res.json({ reminder: updated });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to update the reminder' });
+  }
+});
+
+// Cancel a reminder — explicit, never a silent delete.
+app.post('/api/reminders/:id/cancel', (req, res) => {
+  try {
+    const cancelled = reminderStore.cancelReminder(req.params.id);
+    if (!cancelled) return res.status(404).json({ error: 'Reminder not found' });
+    res.json({ reminder: cancelled });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to cancel the reminder' });
+  }
+});
+
+// Mark a reminder as done.
+app.post('/api/reminders/:id/complete', (req, res) => {
+  try {
+    const completed = reminderStore.completeReminder(req.params.id);
+    if (!completed) return res.status(404).json({ error: 'Reminder not found' });
+    res.json({ reminder: completed });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to complete the reminder' });
+  }
+});
+
+// Delete a reminder outright (the user asked for it to be forgotten).
+app.delete('/api/reminders/:id', (req, res) => {
+  try {
+    const removed = reminderStore.remove(req.params.id);
+    if (!removed) return res.status(404).json({ error: 'Reminder not found' });
+    res.json({ removed: true, id: req.params.id });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to delete the reminder' });
+  }
 });
 
 // ---- LPV — Local Private Vault (post-roadmap capability) ----
@@ -5200,15 +5723,80 @@ app.post('/api/approvals/decide', async (req, res) => {
   try {
     const id = String(req.body?.id ?? '');
     const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'deny' ? 'deny' : '';
-    if (!id || !decision) return res.status(400).json({ error: 'id and decision are required' });
+    if (!id || !decision) return res.status(400).json({ error: "id and decision are required" });
     const via = req.body?.via === 'toast' ? 'toast' : 'browser';
     const capability = typeof req.body?.capability === 'string' ? req.body.capability : undefined;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 300) : undefined;
+    const trustThisApp = req.body?.trust === true;
     const result = await approvalRegistry.decide(id, decision, via, capability, reason);
-    res.json(result);
+    // Complete the exec_launch loop: approval mints a single-use launch token,
+    // and the launch NOW runs with it (the original caller has long returned
+    // the "approval required" error — without this retry the token would sit
+    // unused until it expired). Launch failures are reported honestly.
+    let launch: { success: boolean; result?: unknown; error?: string } | undefined;
+    let trusted: { path?: string; name?: string } | undefined;
+    if (result?.ok === true && decision === 'approve') {
+      const view = result.request as {
+        actionType?: string;
+        issuedToken?: string;
+        backend?: { kind?: string; ref?: string; extra?: { name?: string; path?: string; mtimeMs?: number; size?: number } };
+      } | undefined;
+      if (view?.actionType === 'exec_launch' && view.issuedToken && view.backend?.ref) {
+        // "Always allow": record operator trust for THIS exact file so future
+        // launches run autonomously (the gate consults it for UNKNOWN only).
+        if (trustThisApp && view.backend.extra?.path && typeof view.backend.extra.mtimeMs === 'number') {
+          const entry: TrustedLaunch = {
+            path: String(view.backend.extra.path),
+            mtimeMs: Number(view.backend.extra.mtimeMs),
+            size: Number(view.backend.extra.size ?? 0),
+            name: String(view.backend.extra.name ?? path.basename(String(view.backend.extra.path))),
+            addedAt: Date.now(),
+            addedVia: `approval ${id} (${via})`,
+          };
+          trustedLaunches.set(entry.path.toLowerCase(), entry);
+          while (trustedLaunches.size > TRUSTED_LAUNCHES_MAX) {
+            const oldest = [...trustedLaunches.values()].sort((a, b) => a.addedAt - b.addedAt)[0];
+            if (!oldest) break;
+            trustedLaunches.delete(oldest.path.toLowerCase());
+          }
+          persistTrustedLaunches();
+          trusted = { path: entry.path, name: entry.name };
+          auditAndIngest({ kind: 'trusted_launch_added', path: entry.path, name: entry.name, via }, "trusted-launches");
+        }
+        try {
+          const retryName = typeof view.backend.extra?.name === 'string' && view.backend.extra.name.trim()
+            ? view.backend.extra.name.trim()
+            : undefined;
+          launch = retryName
+            ? { success: true, result: await sys.appLaunchByName(retryName, view.issuedToken) }
+            : { success: true, result: await sys.appLaunchByPath(String(view.backend.ref), view.issuedToken) };
+        } catch (launchErr: any) {
+          launch = { success: false, error: String(launchErr?.message || launchErr).slice(0, 300) };
+        }
+      }
+    }
+    res.json(launch || trusted ? { ...result, launch, trusted } : result);
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to record the decision' });
   }
+});
+
+// ---- Trusted launches (operator TOFU list) ----
+app.get('/api/app/trusted', (_req, res) => {
+  res.json({
+    success: true,
+    trusted: [...trustedLaunches.values()].map((t) => ({ name: t.name, path: t.path, addedAt: t.addedAt, addedVia: t.addedVia })),
+  });
+});
+app.post('/api/app/trusted/revoke', (req, res) => {
+  const target = String(req.body?.path ?? '').trim().toLowerCase();
+  if (!target) return res.status(400).json({ success: false, error: "path is required" });
+  const removed = trustedLaunches.get(target);
+  if (!removed) return res.json({ success: false, error: "that app is not on the trusted list" });
+  trustedLaunches.delete(target);
+  persistTrustedLaunches();
+  auditAndIngest({ kind: 'trusted_launch_revoked', path: removed.path, name: removed.name }, "trusted-launches");
+  res.json({ success: true, revoked: { name: removed.name, path: removed.path } });
 });
 
 app.get('/api/approvals/trust', (req, res) => {
@@ -5352,6 +5940,11 @@ async function startServer() {
         initiationManager.stop();
       } catch {
         // initiation owns its own lifecycle guards
+      }
+      try {
+        reminderScheduler.stop();
+      } catch {
+        // the reminder heartbeat owns its own lifecycle guards
       }
     },
   });

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Security Event Intelligence (Phase E.1) — ingestion, normalization, dedup.
  *
  * Consumes ONLY existing metadata: subsystem audit records (via wrapped
@@ -14,6 +14,7 @@
  * assessments list them under missing information.
  */
 import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs';
 import type {
   IngestStats,
   IntelOptions,
@@ -286,7 +287,43 @@ export class SecurityEventIntel {
   size(): number {
     return this.ring.length;
   }
+
+  /**
+   * Boot-time replay: ingest security records from the E5 audit chain so a
+   * restart does not blind the correlation/assessment context. Bounded (the
+   * last `maxLines` lines); only records whose kind maps to a security
+   * category are ingested, with their ORIGINAL timestamps and an
+   * `audit-replay` provenance marker (distinguishable from live events).
+   * Correlation/assessment staleness rules apply to replayed evidence
+   * exactly as to live evidence — old records attach marked stale.
+   * Returns the number of replayed records.
+   */
+  replayFromAuditFile(auditPath: string, maxLines = 500): number {
+    let raw: string | null = null;
+    try {
+      if (!fs.existsSync(auditPath)) return 0;
+      raw = fs.readFileSync(auditPath, 'utf8');
+    } catch {
+      return 0;
+    }
+    if (raw === null) return 0;
+    const lines = raw.split('\n').filter((l) => l.trim()).slice(-Math.max(1, maxLines));
+    let replayed = 0;
+    for (const line of lines) {
+      try {
+        const rec = JSON.parse(line) as { kind?: unknown; at?: unknown; [k: string]: unknown };
+        if (typeof rec.kind !== 'string') continue;
+        const id = this.ingestRecord({ ...rec, source: typeof rec.source === 'string' ? rec.source : undefined }, 'audit-replay');
+        if (id !== null) replayed++;
+      } catch {
+        /* torn/unparseable line — skipped (never breaks the replay) */
+      }
+    }
+    return replayed;
+  }
 }
+
+
 
 /** Names are metadata; a `name` field on an audit record may be a route or
  *  operation name rather than a process name — accept anything bounded. */

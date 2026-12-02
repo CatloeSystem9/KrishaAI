@@ -3,6 +3,9 @@ import { MapLayerConfig, MapLayerType, WeatherLayerConfig } from './types';
 /**
  * Free & Open Imagery Catalog for Krisha 3D Earth.
  * All layers use public domain or open-access resources requiring 0 paid keys.
+ * Textures are SELF-HOSTED in /public/globe (downloaded once from the
+ * three-globe example assets) — the globe renders fully offline; the
+ * procedural canvas fallback below remains as the last resort.
  */
 export const AVAILABLE_LAYERS: Record<MapLayerType, MapLayerConfig> = {
   satellite: {
@@ -12,11 +15,10 @@ export const AVAILABLE_LAYERS: Record<MapLayerType, MapLayerConfig> = {
     description: 'High-definition photorealistic satellite imagery captured by NASA Blue Marble.',
     attribution: 'NASA Visible Earth / Blue Marble (Public Domain)',
     previewColor: '#1e3a8a',
-    textureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-blue-marble.jpg',
-    nightTextureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-night.jpg',
-    cloudsTextureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-clouds.png',
-    bumpMapUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-topology.png',
-    specularMapUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-water.png',
+    textureUrl: '/globe/earth-blue-marble.jpg',
+    nightTextureUrl: '/globe/earth-night.jpg',
+    bumpMapUrl: '/globe/earth-topology.png',
+    specularMapUrl: '/globe/earth-water.png',
   },
   dark: {
     id: 'dark',
@@ -25,8 +27,8 @@ export const AVAILABLE_LAYERS: Record<MapLayerType, MapLayerConfig> = {
     description: 'Bioluminescent city lights and deep ocean dark matter optimized for Krisha aesthetics.',
     attribution: 'NASA Earth Observatory / Night Lights',
     previewColor: '#090d16',
-    textureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-night.jpg',
-    bumpMapUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-topology.png',
+    textureUrl: '/globe/earth-night.jpg',
+    bumpMapUrl: '/globe/earth-topology.png',
   },
   standard: {
     id: 'standard',
@@ -35,8 +37,8 @@ export const AVAILABLE_LAYERS: Record<MapLayerType, MapLayerConfig> = {
     description: 'Clean cartographic day map showing political landmasses and continental borders.',
     attribution: 'Open Cartography / Natural Earth Data',
     previewColor: '#0f766e',
-    textureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-day.jpg',
-    bumpMapUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-topology.png',
+    textureUrl: '/globe/earth-day.jpg',
+    bumpMapUrl: '/globe/earth-topology.png',
   },
   terrain: {
     id: 'terrain',
@@ -45,7 +47,7 @@ export const AVAILABLE_LAYERS: Record<MapLayerType, MapLayerConfig> = {
     description: 'Hypsometric elevation contours and bathymetric shaded relief.',
     attribution: 'ETOPO1 Global Relief / NOAA',
     previewColor: '#78350f',
-    textureUrl: 'https://unpkg.com/three-globe@2.35.2/example/img/earth-topology.png',
+    textureUrl: '/globe/earth-topology.png',
   },
 };
 

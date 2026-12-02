@@ -11,8 +11,16 @@
  * must stay dependency-free and browser-safe (no `fs`, no `path`).
  */
 
-/** Where the initiation came from. */
-export type InitiationSource = 'scheduler' | 'event_trigger' | 'boot_resume';
+/**
+ * Where the initiation came from.
+ *
+ * `reminder` is the Reminders & Alarms subsystem: a user-requested alarm that
+ * the server-side reminder scheduler fires. It travels over the SAME durable
+ * queue and SSE channel as every other initiation (one delivery path, one
+ * handoff), but the client treats it differently — an alarm the user asked for
+ * is never suppressed by quiet hours or a busy user.
+ */
+export type InitiationSource = 'scheduler' | 'event_trigger' | 'boot_resume' | 'reminder';
 
 /**
  * What the executor should do with the record.

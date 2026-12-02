@@ -69,6 +69,8 @@
 | `src/utils/fileSystemAccess.ts` | future `files.search` / `files.open` tool |
 | `src/utils/locationService.ts` | future `location.get` tool |
 | `src/utils/audio.ts`, `wakeWordListener.ts` | voice I/O channel of the agent |
+| `src/utils/conversationTurnManager.ts` | turn lifecycle + the two-command voice session (counter, `WAKE_WORD_MODE` / `CONTINUOUS_CONVERSATION` / `PROCESSING_RESPONSE`) |
+| `src/utils/voiceSessionController.ts` | seam between the wake-word listener and the turn manager (one wake word → two commands → wake-word mode) |
 | `src/utils/sentimentEngine.ts` | response shaping layer |
 | `src/utils/storage.ts` | persistence primitives (agent adds its own keys) |
 | `server.ts` chat pipeline | seed of the future model-routing layer (Phase 17) |
@@ -3014,3 +3016,76 @@ reaching the queue with a real action), the event triggers (the
 startup, the durable store living in the configured directory), and the
 client (the three actions, transient-vs-standing skips, auto-execute off, and
 never interrupting an active conversation).
+
+## 41. Security System Phase F - Incident Orchestration and End-to-End Response
+
+**Status:** implemented and verified (report: SECURITY-SYSTEM-PHASE-F-REPORT.md; baseline: SECURITY-SYSTEM-PHASE-F-BASELINE.md).
+**Boundary:** COORDINATION only. Phase F connects Phases A-E into traceable incidents; it never
+classifies (Phase E stays the sole intelligence source), never executes containment except
+through Phase D credential-verified pinned pathway, never bypasses the E-stop, and never
+touches Defender/quarantine/uploads.
+
+**New module:** src/agent/incidents/ (node-only; read-only tool securityIntel.incidents).
+
+- **Lifecycle** (incidentTypes.ts): DETECTED -> ASSESSING -> CORRELATED -> ACTION_PENDING ->
+  AWAITING_OPERATOR -> RESPONSE_IN_PROGRESS -> CONTAINED -> RESOLVED -> CLOSED, with
+  INVESTIGATION_REQUIRED / REFUSED / RESPONSE_UNAVAILABLE. A VALID_TRANSITIONS adjacency map
+  rejects every unlisted transition (audited); same-state re-assertion is idempotent; every
+  transition carries an explicit reason. Incidents are created ONLY from assessments with a
+  verified executable-path subject (never the name alone) that are confirmed-by-source or
+  MEDIUM+; benign lifecycle events and monitor-health degradation create nothing.
+- **Evidence model**: per-item source subsystem, original Phase E event id, timestamp, process
+  identity, category, verbatim classification provenance, confidence/severity, age + stale flag
+  (24 h), correlation rule references, and verification status (observed / confirmed-by-source /
+  contradicted). Contradictions are attached (never erased); >=2 contradictions move containment
+  to UNAVAILABLE (human investigation first). UNKNOWN/SUSPICIOUS are never promoted; CRITICAL
+  requires a Phase B CONFIRMED_MALWARE fact.
+- **Store** (incidentStore.ts): bounded registry (24 active / 100 archived / 40 evidence per
+  incident), integrity-hashed JSON snapshot in the protected E5 store, restart restore with
+  corrupt-snapshot fail-safe (empty registry + audit, never trusted).
+- **Orchestrator** (orchestrator.ts): event-driven coalesced processing (250 ms debounce, no
+  polling); associate-or-create by executable-path anchor; credential-revocation sweep (epoch
+  change invalidates pending authorization); stop-transition sweep (marks prohibited responses
+  across all active incidents at the moment of activation); response eligibility evaluated
+  against LIVE state (E-stop, credential enrollment + epoch, authoritative confirmation,
+  contradictions) immediately before execution.
+- **Containment execution**: respondContain re-evaluates eligibility, then calls Phase D's
+  issueApproval(pid, operatorCredential) + contain(pid, token) UNMODIFIED. Approval-time
+  refusals do NOT transition the incident (retry with the real decision remains possible);
+  attempted=true means Phase D execution was attempted. TERMINATED -> CONTAINED -> RESOLVED;
+  ALREADY_EXITED -> RESOLVED (accurate outcome); REFUSED_* -> REFUSED;
+  ACCESS_DENIED/VERIFICATION_UNAVAILABLE/IDENTITY_NOT_GUARANTEED -> RESPONSE_UNAVAILABLE.
+
+**Routes/tools:** read-only GET /api/security/incidents (+ ?id=) and agent tool
+securityIntel.incidents; coordinated containment POST /api/incidents/contain (permission
+application.launch, rate-limited, NOT stop-blocked at the route so the incident records the
+block honestly - the E-stop remains authoritative inside the orchestrator and Phase D).
+
+**Tests:** scripts/test-incident-orchestration.ts - 56 assertions, 0 failed: creation and
+path-anchored association (name-never-identity), state-machine discipline (invalid transitions
+rejected + audited), evidence provenance/freshness/contradictions, policy bounds (benign events
+and UNKNOWN create nothing), restart recovery + corrupt-snapshot fail-safe, E-stop sweep and
+fail-closed execution, credential-revocation invalidation, unauthorized-attempt refusal,
+end-to-end simulation (Phase A observation -> simulated authoritative detection -> Phase E
+assessment -> Phase F incident -> eligibility -> unauthorized refusal -> valid isolated operator
+approval -> mocked termination -> resolved outcome), concurrency (one incident per subject under
+parallel processing), audit metadata-only privacy, degraded dependencies.
+
+**Known limitations:** in-memory intel ring means incident event-id references can dangle after
+restart (bounded inline evidence copies survive; originals live in the E5 audit chain); the
+same-user OS boundary applies to incident routes as to every other surface; E5-M1 structural
+guardrail assertions currently report 2 write/mkdir call sites in server.ts due to concurrent
+user-owned approval-policy WIP (not reconciled by Phase F; functional M1 assertions pass).
+
+**Phase F post-acceptance hardening:** E5-M1 structural guardrail is now an anchor-allowlist
+(named write/mkdir sites only, count-agnostic); incident retention auto-closes RESOLVED
+incidents past 7 days; readAuditTail performs a bounded 8 KB tail read (O(1) appends, H4
+invariant intact); the situation view carries a Defender >24 h contingency flag with the
+operator runbook; R8 family-cluster correlation links per-path incidents sharing a malware
+family directory (familyKey); boot-time audit replay restores the intelligence context from
+the last 500 E5 audit records (audit-replay provenance, staleness rules identical).
+
+**Known limitations (continued):** the same-user OS boundary applies to incident routes as to
+every other surface; the SPF-visual suite currently reports 3-5 failures in the server-OCR
+redaction path caused by concurrent user-owned vision WIP (not touched by Phase F).
+

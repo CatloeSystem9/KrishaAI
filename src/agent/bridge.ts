@@ -20,8 +20,9 @@ import { LiveScreenWatcher } from './vision/liveWatcher';
 import { ScreenUnderstandingService } from './vision/screenUnderstanding';
 import { AmbientScreenGlance } from './vision/ambientGlance';
 import { createLivePerceptionTools } from './vision/liveTools';
-import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
+import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
 import { createOfficeTools } from './office/officeTools';
+import { createCodeReviewTools } from './codeReview/codeReviewTools';
 import { LearningService } from './learning/learningService';
 import { WorkflowAwarePlanner } from './learning/workflowPlanner';
 import { LearningOrchestrator } from './learning/learningOrchestrator';
@@ -59,6 +60,7 @@ import { LongRunManager, createLongRunTools } from './longrun';
 import { CapabilityCatalog, createCapabilityTools, SpecialistCatalogSource, PublicApisCatalogSource } from './capabilities';
 import { ProjectEngine, HttpProjectFs, createProjectTools } from './projects';
 import { GoalEngine, createGoalTools } from './goals';
+import { createReminderTools } from './reminders/reminderTools';
 import { HttpBrowserBackend } from './browser/httpBrowser';
 import { createBrowserTools as createBrowserAgentTools } from './browser/browserTools';
 import { FilesystemService, ApplicationService } from './system/systemServices';
@@ -362,6 +364,10 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   // spreadsheet/presentation work (same doctrine as mouse/keyboard).
   registry.registerAll(createOfficeTools());
 
+  // Code-review tool: bug hunting in real code files via the local server —
+  // deep model review online, fully offline heuristic scan otherwise. Read-only.
+  registry.registerAll(createCodeReviewTools());
+
   // Multimodal intelligence (Phase 14): a task-scoped, bounded evidence
   // context fed by text, Phase 4/13 screen evidence, Phase 8 browser state,
   // Phase 9 application state, and Phase 3 tool results. Purely additive:
@@ -549,6 +555,12 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     getTask: (id) => store.get(id),
   });
   registry.registerAll(createGoalTools({ goals }));
+
+  // Reminders & Alarms: schedule/list/edit/cancel/complete a reminder. The
+  // TIME is resolved by the deterministic server-side parser — the model may
+  // phrase the confirmation but it never decides when the alarm rings. The
+  // tools are thin verbs over the durable server store.
+  registry.registerAll(createReminderTools());
 
   // Model routing (Phase 17): deterministic classification + smallest-capable
   // model selection over the registry of configured models. Decision-only —
@@ -886,4 +898,4 @@ export async function runAgentTask(system: AgentSystem, text: string): Promise<A
   return { task, summary: task.summary || '' };
 }
 
-export { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent };
+export { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent };

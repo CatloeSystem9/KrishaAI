@@ -503,8 +503,10 @@ export function parseFileCommand(text: string): {
     };
   }
 
-  // Direct file with extension: e.g. "open resume.pdf", "open document.pdf", "view notes.txt"
-  const directFileWithExtRegex = /\b(?:open|show|view|get|pull\s+up|load)\s+(?:a\s+|the\s+|my\s+)?([a-z0-9_\-\s]+\.(?:pdf|txt|md|docx?|json|js|ts|tsx|py|csv|png|jpe?g|webp))\b/i;
+  // Direct file with extension: e.g. "open resume.pdf", "open budget.xlsx", "view notes.txt"
+  // Extensions mirror the server's safe-open allowlist (OPEN_FILE_EXTENSIONS)
+  // so every openable type is reachable from chat.
+  const directFileWithExtRegex = /\b(?:open|show|view|get|pull\s+up|load)\s+(?:a\s+|the\s+|my\s+)?([a-z0-9_\-\s]+\.(?:pdf|txt|md|docx?|xlsx?|pptx?|rtf|od[tsdp]|json|js|ts|tsx|py|csv|log|png|jpe?g|gif|bmp|webp|svg|mp3|wav|ogg|flac|m4a|mp4|webm|mkv))\b/i;
   const matchDirectFile = clean.match(directFileWithExtRegex);
   if (matchDirectFile) {
     return {

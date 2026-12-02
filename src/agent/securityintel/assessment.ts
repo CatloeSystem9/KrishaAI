@@ -109,6 +109,10 @@ export class AssessmentEngine {
     const assessments: ThreatAssessment[] = [];
 
     for (const correlation of results) {
+      // R8 family clusters are consumed by the INCIDENT layer (Phase F links
+      // per-path incidents via familyKey) — a directory is not a verified
+      // executable subject, so it never becomes an assessment.
+      if (correlation.familyOnly === true) continue;
       const evidence = evidenceEvents(events, correlation.evidenceEventIds);
       if (evidence.length === 0) continue;
 
@@ -179,12 +183,18 @@ export class AssessmentEngine {
     }
 
     // Standalone source-confirmed detections (a Phase B CONFIRMED_MALWARE
-    // fact without any correlation) — referenced, never upgraded.
-    const correlatedRefs = new Set(assessments.flatMap((a) => a.evidenceRefs));
+    // fact without any correlation) - referenced, never upgraded.
+    // Phase F correction: a correlation whose evidence spans MULTIPLE
+    // subjects collapses its subject to one event — without this guard, a
+    // distinct subject sharing only a name in the merged group would never
+    // be assessed (incorrect incident association). Skip only when an
+    // assessment ALREADY covers the event's own executable path; distinct
+    // subjects always get their own confirmed assessment.
     for (const event of events) {
       if (event.category !== 'detection') continue;
       if ((event.subject.classification ?? '').toUpperCase() !== 'CONFIRMED_MALWARE') continue;
-      if (correlatedRefs.has(event.id)) continue;
+      const evtPath = event.subject.executablePath?.toLowerCase();
+      if (evtPath !== undefined && assessments.some((a) => a.subject.executablePath?.toLowerCase() === evtPath)) continue;
       assessments.push({
         id: `tae_${now.toString(36)}_${randomBytes(5).toString('hex')}`,
         kind: 'confirmed-by-source',

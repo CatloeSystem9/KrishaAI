@@ -397,6 +397,13 @@ export class ApprovalRegistry {
       expiresAt: request.expiresAt,
       surfaced: request.surfaced,
       autoApprovable: isAutoApprovable(request.actionType),
+      // Operator-facing backend identity (kind + opaque ref, e.g. the target
+      // path of an exec_launch) — lets a decision surface complete the action
+      // loop (the exec_launch retry needs the ref and the original app name).
+      // No secrets, no tokens.
+      ...(request.backend
+        ? { backend: { kind: request.backend.kind, ref: request.backend.ref, extra: request.backend.extra ?? {} } }
+        : {}),
       ...(request.issuedToken ? { issuedToken: request.issuedToken } : {}),
       ...(request.result ? { result: request.result } : {}),
     };

@@ -697,7 +697,22 @@ function readAuditTail(): { state: 'empty' | 'ok' | 'lost'; seq: number; prevHas
   const file = path.join(storeRoot, AUDIT_DIR, AUDIT_FILE);
   let raw: string;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    // Bounded tail read: the chain state lives in the LAST complete line, so
+    // a small window from the end keeps appends O(1) instead of O(file-size)
+    // as the chain grows. The disk remains the single source of truth (no
+    // cached prevHash — H4's invariant); full-file verification stays in
+    // verifyAuditChain.
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const window = Math.min(size, 8192);
+      const buf = Buffer.alloc(window);
+      fs.readSync(fd, buf, 0, window, size - window);
+      raw = buf.toString('utf8');
+      if (!raw.includes('\n')) raw = fs.readFileSync(file, 'utf8'); // pathological single-line file
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return { state: 'lost', seq: 0, prevHash: 'genesis', hash: '' };
   }
@@ -929,6 +944,12 @@ export function verifyAuditChain(): {
 export const OPEN_FILE_EXTENSIONS: Set<string> = new Set([
   'txt', 'md', 'log', 'csv', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp',
   'svg', 'mp3', 'wav', 'ogg', 'flac', 'm4a', 'mp4', 'webm', 'mkv', 'json',
+  // Documents — data formats whose handlers render content (Word/PowerPoint/
+  // Excel/OpenDocument/RTF). Macro-enabled formats (docm/xlsm/pptm) stay OFF
+  // deliberately: they carry executable script payloads (D8 doctrine).
+  'docx', 'doc', 'rtf', 'odt',
+  'xlsx', 'xls', 'ods',
+  'pptx', 'ppt', 'odp',
 ]);
 
 // ---------------------------------------------------------------------------

@@ -56,13 +56,18 @@ function isCurrentSession(session: number): boolean {
 // inactivity tracker subscribes here so replies reset the silence clock. The
 // signal carries no content — just "playback started" — session-checked so
 // superseded/recovered sessions cannot fake activity.
-let voiceOutputActivityListener: ((started: boolean) => void) | null = null;
-export function setVoiceOutputActivityListener(fn: ((started: boolean) => void) | null): void {
+// The spoken text rides along so the wake-word listener can recognise the
+// speaker echo of Krisha's own voice (her reply must never be heard as a
+// user command).
+let voiceOutputActivityListener: ((started: boolean, spokenText: string) => void) | null = null;
+export function setVoiceOutputActivityListener(
+  fn: ((started: boolean, spokenText: string) => void) | null
+): void {
   voiceOutputActivityListener = fn;
 }
-function notifyVoiceOutputActivity(started: boolean): void {
+function notifyVoiceOutputActivity(started: boolean, spokenText: string = ''): void {
   try {
-    voiceOutputActivityListener?.(started);
+    voiceOutputActivityListener?.(started, spokenText);
   } catch {}
 }
 
@@ -321,7 +326,7 @@ export async function speakKrishaText(
         audio.onplay = () => {
           if (!isCurrentSession(session)) return;
           onStart?.();
-          notifyVoiceOutputActivity(true);
+          notifyVoiceOutputActivity(true, cleaned);
           // Connect to Krix 3D lip-sync analyser (real audio frequency analysis)
           const bridge = getKrixBridge();
           bridge?.startKrixAudioAnalysis(audio);
@@ -341,7 +346,7 @@ export async function speakKrishaText(
           if (!isCurrentSession(session)) return;
           clearTimeout(stuckTimer);
           teardownLipSync();
-          notifyVoiceOutputActivity(false); // Step 5: playback end signal
+          notifyVoiceOutputActivity(false, cleaned); // Step 5: playback end signal
           onEnd?.();
           currentAudio = null;
         };
@@ -547,7 +552,7 @@ function playWebSpeechFallback(
   utterance.onstart = () => {
     if (!isCurrentSession(session)) return;
     onStart?.();
-    notifyVoiceOutputActivity(true);
+    notifyVoiceOutputActivity(true, clean);
     let open = false;
     // Push synthetic lip-sync volume for the 3D avatar (Web Speech API
     // doesn't expose raw audio so we simulate with the mouth-open toggle)
@@ -567,7 +572,7 @@ function playWebSpeechFallback(
     if (mouthInterval) clearInterval(mouthInterval);
     onSpeakingChunk?.(false);
     getKrixBridge()?.pushKrixLipSyncVolume(0);
-    notifyVoiceOutputActivity(false); // Step 5: playback end signal
+    notifyVoiceOutputActivity(false, clean); // Step 5: playback end signal
     onEnd?.();
     currentUtterance = null;
   };
@@ -577,7 +582,7 @@ function playWebSpeechFallback(
     if (mouthInterval) clearInterval(mouthInterval);
     onSpeakingChunk?.(false);
     getKrixBridge()?.pushKrixLipSyncVolume(0);
-    notifyVoiceOutputActivity(false); // Step 5: playback end signal
+    notifyVoiceOutputActivity(false, clean); // Step 5: playback end signal
     onEnd?.();
     currentUtterance = null;
   };

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Security Intelligence, Correlation and Response Readiness (Phase E) — test suite.
  *
  * Usage:  npx tsx scripts/test-security-intel.ts
@@ -553,6 +553,7 @@ async function req(port: number, rPath: string, method: string, body?: unknown, 
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const r = http.request(`http://127.0.0.1:${port}${rPath}`, {
+      agent: false, // fresh connection per request (stale keep-alive sockets reset mid-request)
       method,
       headers: payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
     }, (res) => {

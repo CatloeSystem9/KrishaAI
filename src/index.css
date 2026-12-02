@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+/* Offline font stack: the families self-hosted in /public/fonts (fonts.css is
+   linked from index.html). Wiring them into Tailwind v4's theme makes
+   font-sans / font-display resolve to the local files with zero network.
+   Manrope is the single UI typeface — headings, body, buttons, labels and
+   chat messages all resolve to it through font-sans. */
+@theme {
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Manrope", ui-sans-serif, system-ui, sans-serif;
+}
+
 /* High-performance GPU-accelerated scrolling styles */
 @layer utilities {
   .smooth-scroll {

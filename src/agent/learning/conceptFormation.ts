@@ -52,9 +52,11 @@ export class ConceptFormation {
     const verificationStatus: VerificationStatus =
       candidate.source === 'academy'
         ? 'hypothesis'
-        : candidate.source === 'conversation' || candidate.source === 'correction'
-          ? 'user_provided'
-          : 'unverified';
+        : candidate.source === 'correction'
+          ? 'hypothesis'
+          : candidate.source === 'conversation'
+            ? 'user_provided'
+            : 'unverified';
 
     const concept: AcquiredConcept = {
       id: conceptId,
@@ -178,14 +180,26 @@ export class ConceptFormation {
       };
     }
 
-    // Pattern 2: "<Subject> is/are/means/refers to/uses/requires <rest>"
-    const copulaMatch = text.match(
-      /^([A-Za-z0-9_ .+-]{2,50}?)\s+(?:is|are|means|refers to|defined as|uses|requires|consists of|enables|runs on)\s+(.+)$/i
+    // Strip leading discourse markers so "Actually, the port is 8443" does not
+    // become the label "Actually" and the fallback tokens are meaningful.
+    const stripped =
+      text
+        .replace(
+          /^(?:(?:no|okay|ok|hey|hi|actually|correction|wait|hmm|also|so|right|well|note\s+that|remember\s+that|actually)\b[\s,!.]*)+/i,
+          ''
+        )
+        .trim() || text;
+
+    // Pattern 2: "<Subject> is/are/means/refers to/uses/requires <rest>".
+    // The subject may contain an em dash or quotes, so the label class is
+    // widened beyond plain word characters.
+    const copulaMatch = stripped.match(
+      /^([A-Za-z0-9_ .+'"()\-–—]{2,60}?)\s+(?:is|are|means|refers to|defined as|uses|requires|consists of|enables|runs on)\s+(.+)$/i
     );
     if (copulaMatch) {
       return {
         label: this.cleanLabel(copulaMatch[1]),
-        definition: text,
+        definition: stripped,
       };
     }
 
@@ -195,14 +209,16 @@ export class ConceptFormation {
       return { label: this.cleanLabel(topic), definition: text };
     }
 
-    const tokens = tokenize(text).slice(0, 3);
-    const label = tokens.length > 0 ? tokens.join(' ') : text.slice(0, 30);
+    const tokens = tokenize(stripped).slice(0, 3);
+    const label = tokens.length > 0 ? tokens.join(' ') : stripped.slice(0, 30);
     return { label: this.cleanLabel(label), definition: text };
   }
 
   private cleanLabel(raw: string): string {
     return raw
       .replace(/^(?:the|a|an|in|for|about)\s+/i, '')
+      // Drop a dangling em/en dash or colon left by a stripped clause.
+      .replace(/[\s\-–—:;,]+$/i, '')
       .trim()
       .slice(0, 60);
   }

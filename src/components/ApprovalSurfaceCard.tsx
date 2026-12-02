@@ -110,7 +110,7 @@ export function ApprovalSurfaceCard({ isLightMode }: { isLightMode: boolean }) {
     };
   }, []);
 
-  const act = useCallback(async (decision: 'approve' | 'deny') => {
+  const act = useCallback(async (decision: 'approve' | 'deny', trust = false) => {
     if (!pending || busy) return;
     setBusy(true);
     try {
@@ -120,6 +120,7 @@ export function ApprovalSurfaceCard({ isLightMode }: { isLightMode: boolean }) {
         body: JSON.stringify({
           id: pending.id,
           decision,
+          trust,
           capability: pending.capability,
           via: 'browser',
         }),
@@ -171,6 +172,16 @@ export function ApprovalSurfaceCard({ isLightMode }: { isLightMode: boolean }) {
         >
           Approve
         </button>
+        {pending.actionType === 'exec_launch' && (
+          <button
+            onClick={() => { void act('approve', true); }}
+            disabled={busy}
+            title="Launch now AND let Krisha open this app by herself from now on (until the app is updated or revoked)"
+            style={{ flex: 1.4, padding: '8px 0', borderRadius: 9, border: 'none', cursor: busy ? 'wait' : 'pointer', fontWeight: 700, fontSize: 12, background: '#22c55e', color: '#fff' }}
+          >
+            Always allow
+          </button>
+        )}
         <button
           onClick={() => { void act('deny'); }}
           disabled={busy}

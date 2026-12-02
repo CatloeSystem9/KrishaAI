@@ -37,7 +37,8 @@ import { formatLearningContext } from './contextFormatter';
 import { ErrorAnalysis } from './errorAnalysis';
 import { ExperienceLearning } from './experienceLearning';
 import { KnowledgeIntegration } from './knowledgeIntegration';
-import { LearningIntake } from './learningIntake';
+import { LearningIntake, extractCorrectionPair } from './learningIntake';
+import type { CorrectionPair } from './learningIntake';
 import { LearningStore } from './learningStore';
 import { LearningToLearn } from './learningToLearn';
 import type {
@@ -331,6 +332,46 @@ export class LearningOrchestrator {
   /** Process a single LearningCandidate through ConceptFormation + KnowledgeIntegration. */
   processCandidate(candidate: LearningCandidate): LearningOutcome {
     const outcome = emptyOutcome(candidate.sessionId);
+
+    // ---------------------------------------------------------------
+    // Correction routing: a correction is NOT a plain concept. It becomes a
+    // validated StructuredCorrection (mistake → cause → evidence → concept
+    // link) so it can be applied as authoritative guidance later while the
+    // derived concept itself stays a user-asserted hypothesis.
+    // ---------------------------------------------------------------
+    if (candidate.type === 'correction') {
+      const pair =
+        (candidate.context?.correctionPair as CorrectionPair | undefined) ??
+        extractCorrectionPair(candidate.content);
+      if (pair.correction && pair.correction.trim().length >= 4) {
+        const record = this.processCorrection(
+          pair.mistake,
+          pair.correction,
+          pair.mistake
+        );
+        outcome.validatedItems.push(record.id);
+        outcome.understood.push(
+          `Correction recorded: ${record.correctedKnowledge.slice(0, 160)}`
+        );
+        for (const cid of record.conceptIds) {
+          const concept = this.store.getConcept(cid);
+          if (!concept) continue;
+          if (concept.version <= 1) outcome.conceptsAcquired.push(cid);
+          else outcome.conceptsUpdated.push(cid);
+        }
+        this.learningToLearn.trackAttempt(
+          'correction',
+          candidate.source,
+          true,
+          record.id,
+          this.store
+        );
+        return outcome;
+      }
+      // A correction we cannot split confidently falls through and is kept as
+      // an ordinary concept rather than a bogus correction record.
+    }
+
     const existing = this.store.getAllConcepts();
     const { concepts, uncertainties } = this.formation.extractConcepts(
       candidate,

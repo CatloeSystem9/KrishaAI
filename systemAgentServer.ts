@@ -15,7 +15,7 @@ import path from 'path';
 import os from 'os';
 // E5 M1: path-safety authority moved to serverSafety.ts (hardened resolution
 // + protected-storage refusal). Re-exported for compatibility.
-import { resolveSafePath, allowedRoots, assertNotProtected, isProtectedPath, OPEN_FILE_EXTENSIONS } from './serverSafety';
+import { resolveSafePath, allowedRoots, assertNotProtected, isProtectedPath, OPEN_FILE_EXTENSIONS, stopKind } from './serverSafety';
 // E5 M2: all sandbox-managed MUTATIONS flow through sandboxCore (identity
 // revalidation, parent-directory validation, E4 safe staging, in-process
 // stop/permission gate). Reads keep the M1 path guards; bounded file reads
@@ -220,9 +220,12 @@ export async function fsOpenWithAssociation(filePath: string): Promise<string> {
   if (!OPEN_FILE_EXTENSIONS.has(ext)) {
     throw new Error(`Opening "${path.basename(fullPath)}" is not permitted — ".${ext || 'unknown'}" is not on the safe-open allowlist (use the text preview instead)`);
   }
-  // Spawn detached via cmd start — validated path only, never arbitrary commands.
+  // Open through explorer.exe on the interactive desktop: cmd `start` from the
+  // hidden server console resolves associations unreliably (silent no-ops),
+  // while explorer always runs ShellExecute where the user can actually see
+  // the result. Validated path only — never arbitrary commands.
   const { spawn } = await import('child_process');
-  const child = spawn('cmd.exe', ['/c', 'start', '', fullPath], { detached: true, stdio: 'ignore', windowsHide: true });
+  const child = spawn('explorer.exe', [fullPath], { detached: true, stdio: 'ignore', windowsHide: false });
   child.unref();
   return fullPath;
 }
@@ -231,9 +234,9 @@ export async function fsOpenWithAssociation(filePath: string): Promise<string> {
 
 export interface DiscoveredApp {
   name: string;
-  source: 'start_menu' | 'path' | 'registry';
+  source: 'start_menu' | 'path' | 'registry' | 'start_apps';
   target: string;
-}
+  }
 
 let discoveryCache: { apps: DiscoveredApp[]; at: number } | null = null;
 const DISCOVERY_TTL_MS = 5 * 60 * 1000;
@@ -300,7 +303,12 @@ export async function appDiscover(force = false): Promise<DiscoveredApp[]> {
     path.join(home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
   ];
   const collectLinks = async (dir: string, depth: number): Promise<void> => {
-    if (depth > 3 || apps.length >= 120) return;
+    // 400: a typical machine has 150-250 Start Menu shortcuts across both
+    // roots (206 on the operator's laptop) — the old cap of 120 stopped the
+    // scan inside the all-users menu and NEVER reached the user's own menu,
+    // hiding installed apps (e.g. Roblox) from discovery. Each entry is a
+    // tiny name object; the full coverage costs kilobytes.
+    if (depth > 3 || apps.length >= 400) return;
     let names: string[];
     try {
       names = await fsp.readdir(dir);
@@ -313,7 +321,7 @@ export async function appDiscover(force = false): Promise<DiscoveredApp[]> {
         const st = await fsp.stat(full);
         if (st.isDirectory()) {
           await collectLinks(full, depth + 1);
-        } else if (name.toLowerCase().endsWith('.lnk') && apps.length < 120) {
+        } else if (name.toLowerCase().endsWith('.lnk') && apps.length < 400) {
           const appName = name.replace(/\.lnk$/i, '').trim();
           const key = appName.toLowerCase();
           if (!seen.has(key)) {
@@ -328,13 +336,48 @@ export async function appDiscover(force = false): Promise<DiscoveredApp[]> {
     await collectLinks(dir, 0);
   }
 
+  // Get-StartApps: the FULL Start Menu as the OS sees it — including Store/UWP
+  // apps, Google-Play entries and other AppUserModelID targets that have NO
+  // .lnk file anywhere on disk. This is the generic layer that makes NEW apps
+  // work without per-app integration: whatever the operator installs shows up
+  // here on the next discovery cycle. File-backed (.lnk) entries keep
+  // priority (they are exec-gate classifiable); names already seen are skipped.
+  try {
+    const { execFile } = await import('child_process');
+    const { promisify } = await import('util');
+    const execFileAsync = promisify(execFile);
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', 'Get-StartApps | Select-Object -First 400 Name,AppID | ConvertTo-Json -Compress'],
+      { timeout: 20000, windowsHide: true }
+    );
+    let parsed: Array<{ Name?: string; AppID?: string }> = [];
+    const trimmed = stdout.trim();
+    if (trimmed) {
+      parsed = JSON.parse(trimmed) as Array<{ Name?: string; AppID?: string }>;
+      if (!Array.isArray(parsed)) parsed = [];
+    }
+    for (const entry of parsed) {
+      if (apps.length >= 600) break;
+      const name = String(entry?.Name ?? '').trim();
+      const appId = String(entry?.AppID ?? '').trim();
+      if (!name || !appId || appId === '1') continue; // AppID '1' is the unnamed desktop placeholder
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      apps.push({ name, source: 'start_apps', target: appId });
+    }
+  } catch {
+    /* Get-StartApps unavailable — the .lnk + PATH results above still stand */
+  }
+
   // PATH executables (bounded to a few common directories).
   const pathDirs = (process.env.PATH || '').split(';').filter(Boolean).slice(0, 12);
   for (const dir of pathDirs) {
     try {
       const names = await fsp.readdir(dir);
       for (const name of names) {
-        if (!name.toLowerCase().endsWith('.exe') || apps.length >= 150) continue;
+        if (!name.toLowerCase().endsWith('.exe') || apps.length >= 600) continue;
         const appName = name.replace(/\.exe$/i, '');
         const key = appName.toLowerCase();
         if (!seen.has(key)) {
@@ -378,6 +421,12 @@ export async function appLaunchByName(
   const { spawn } = await import('child_process');
   const cleanName = name.trim().toLowerCase();
 
+  // 0. E5: launches are refused while the emergency stop is active — on
+  // every dispatch path (protocol, known apps, Start Menu, store apps).
+  if (stopKind() !== 'INACTIVE') {
+    throw new Error('Emergency stop is active — app launches are refused');
+  }
+
   // 1. Direct protocol scheme dispatch (e.g. "ms-calculator:", "notepad:")
   const targetProtocol = protocol || (cleanName.includes(':') && /^[a-z0-9\-.]+:/i.test(cleanName) ? cleanName : undefined);
   if (targetProtocol) {
@@ -402,25 +451,53 @@ export async function appLaunchByName(
     return { launched: systemApp.name, target: systemApp.target };
   }
 
-  // 3. Search discovered applications
-  const apps = await appDiscover();
-  const match =
-    apps.find((a) => a.name.toLowerCase() === cleanName) ??
-    apps.find((a) => a.name.toLowerCase().startsWith(cleanName)) ??
-    apps.find((a) => a.name.toLowerCase().includes(cleanName));
-
+  // 3. Search discovered applications. Prefix matches are ranked by the
+  // CLOSEST name (shortest suffix, then alphabetical) so a query like
+  // "roblox" resolves to "Roblox Player" rather than whichever "Roblox *"
+  // app happened to be discovered first (e.g. Roblox Studio).
+  const pickMatch = (list: DiscoveredApp[]): DiscoveredApp | undefined => {
+    const prefixMatches = list
+      .filter((a) => a.name.toLowerCase().startsWith(cleanName))
+      .sort((a, b) => a.name.length - b.name.length || a.name.localeCompare(b.name));
+    return (
+      list.find((a) => a.name.toLowerCase() === cleanName) ??
+      prefixMatches[0] ??
+      list.find((a) => a.name.toLowerCase().includes(cleanName))
+    );
+  };
+  let match = pickMatch(await appDiscover());
   if (!match) {
-    // 4. Fallback: attempt direct Windows shell execution for the named executable or command
-    const child = spawn('cmd.exe', ['/c', 'start', '', cleanName], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-    return { launched: name, target: cleanName };
+    // Newly installed apps may postdate the discovery cache — force ONE fresh
+    // scan before giving up (generic: works for anything installed moments ago).
+    match = pickMatch(await appDiscover(true));
+  }
+  if (!match) {
+    // Honest failure — NO blind spawn: an undiscovered name must never become
+    // an ungated shell command. The caller is told exactly what works.
+    throw new Error(
+      `No installed app matches "${name.slice(0, 60)}" — try the exact Start-Menu name, or give the full path to its .exe (path launches run through the execution gate)`
+    );
   }
 
-  // Phase C execution gate: single authoritative decision before spawn.
+  // 4. Start-Menu apps whose target is an AppUserModelID (Store/UWP apps,
+  //    Google-Play entries, packaged desktop apps): there is no file on disk
+  //    to classify — the discovered allowlist IS the control and Windows' own
+  //    sandbox is the boundary for packaged apps. Spawned via shell:appsFolder.
+  if (match.source === 'start_apps') {
+    const target = match.target;
+    if (/^[a-z][a-z0-9+.\-]*:/i.test(target)) {
+      // Protocol-style AppID (e.g. googleplaygames://launch/...).
+      const child = spawn('cmd.exe', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+    } else {
+      const child = spawn('explorer.exe', [`shell:appsFolder\\${target}`], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+    }
+    return { launched: match.name, target };
+  }
+
+  // 5. Phase C execution gate: single authoritative decision for file-backed
+  // targets (Start-Menu shortcuts, PATH executables) before spawn.
   if (execGate) {
     const decision = await execGate.decide({ path: match.target, name: match.name, approvalToken });
     if (decision.decision !== 'ALLOW') {
@@ -468,9 +545,14 @@ export async function appStatus(processName: string): Promise<{ name: string; ru
   const { promisify } = await import('util');
   const execFileAsync = promisify(execFile);
   try {
+    // Substring match: installed apps often run under a different process
+    // name than their display name (e.g. "Roblox Player" runs as
+    // RobloxPlayerBeta) — an exact-name check would honestly report
+    // running:false for an app that IS running.
+    const pattern = `*${clean.replace(/'/g, "''")}*`;
     const { stdout } = await execFileAsync(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', `Get-Process -Name '${clean.replace(/'/g, "''")}' -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty Id`],
+      ['-NoProfile', '-NonInteractive', '-Command', `Get-Process | Where-Object { $_.Name -like '${pattern}' } | Select-Object -First 5 -ExpandProperty Id`],
       { timeout: 15000, windowsHide: true }
     );
     const pids = stdout.split(/\r?\n/).map((l) => parseInt(l.trim(), 10)).filter((n) => Number.isFinite(n));

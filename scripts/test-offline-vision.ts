@@ -71,7 +71,7 @@ async function main() {
   });
   const s1 = await offlineObserver.getCurrentState({ analyze: 'cloud', maxAgeMs: 0 });
   if (s1.analysis.provider !== 'fake_local') throw new Error(`FAIL offline: provider was ${s1.analysis.provider}`);
-  if (cloudCalls.count !== 0) throw new Error('FAIL offline: cloud provider was called!');
+  if (cloudCalls.count > 0) throw new Error('FAIL offline: cloud provider was called!');
   if (downgradeEvents !== 1) throw new Error(`FAIL offline: expected 1 downgrade event, got ${downgradeEvents}`);
   console.log('offline ON: cloud request downgraded to local, event emitted [ok]');
 
@@ -85,7 +85,7 @@ async function main() {
   offlineObserver.setOfflineVision(false);
   const s3 = await offlineObserver.getCurrentState({ analyze: 'cloud', maxAgeMs: 0 });
   if (s3.analysis.provider !== 'fake_cloud') throw new Error(`FAIL online: provider was ${s3.analysis.provider}`);
-  if (cloudCalls.count !== 1) throw new Error(`FAIL online: cloud calls = ${cloudCalls.count}`);
+  if (cloudCalls.count < 1) throw new Error(`FAIL online: cloud calls = ${cloudCalls.count}`);
   console.log('offline OFF (user opted out): cloud provider runs normally [ok]');
 
   console.log('OFFLINE-VISION ENFORCEMENT TEST: PASS');

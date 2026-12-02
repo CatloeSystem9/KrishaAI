@@ -236,7 +236,10 @@ export class ConsolidationEngine {
       metadata: { auditReflection: true, auditKind, occurrences: Math.floor(count) },
     });
     const action = outcome.action === 'created' ? 'created' : outcome.action === 'merged' ? 'merged' : outcome.action === 'superseded' ? 'superseded' : 'rejected';
-    return this.record({ action, reason: `audit_reflection_${outcome.action}`, kind: 'decision', source: 'task_result', confidence: outcome.record?.confidence ?? 0, surface: 'memory', relatedMemoryId: outcome.record?.id });
+    // Only created/merged/superseded outcomes carry a record; `rejected` has
+    // none, so narrow before touching it.
+    const stored = outcome.action === 'rejected' ? undefined : outcome.record;
+    return this.record({ action, reason: `audit_reflection_${outcome.action}`, kind: 'decision', source: 'task_result', confidence: stored?.confidence ?? 0, surface: 'memory', relatedMemoryId: stored?.id });
   }
 
   // ---------------------------------------------------------------- internals

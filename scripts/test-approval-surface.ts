@@ -151,7 +151,7 @@ console.log('\n2b. Trust gate — an old break does not invalidate a verified ta
   const gate = makeGate(entries, { verified: false, coversTail: true });
   const state = gate.getState();
   assertEqual(state.chainVerified, false, 'the whole-file verdict is reported honestly');
-  assert(state.chainReason, 'the whole-file failure reason is reported');
+  assert(Boolean(state.chainReason), 'the whole-file failure reason is reported');
   assertEqual(state.evidenceVerified, true, 'the recent evidence is verified');
   assert(gate.evaluate('rollback').trusted, 'the recent verified evidence is still usable');
 }
@@ -442,11 +442,11 @@ console.log('\n17. Registry — the capability is released only through the pend
   const listed = registry.list();
   assertEqual(listed.length, 1, 'the request is listed');
   assert(
-    !('capability' in (listed[0] as Record<string, unknown>)),
+    !('capability' in (listed[0] as unknown as Record<string, unknown>)),
     'the general listing does NOT carry the capability'
   );
   assert(
-    'capability' in (registry.pending()[0] as Record<string, unknown>),
+    'capability' in (registry.pending()[0] as unknown as Record<string, unknown>),
     'the operator-facing pending listing DOES carry the capability'
   );
 }

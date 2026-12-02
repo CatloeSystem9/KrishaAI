@@ -249,6 +249,21 @@ export class IncidentOrchestrator {
       this.refreshResponseEligibility(incident);
     }
 
+    // R8 family clusters: link per-path incidents sharing a malware-family
+    // directory (stable familyKey; visible in operator status).
+    for (const correlation of correlations) {
+      if (correlation.ruleId !== 'R8_family_cluster' || !correlation.familyKey) continue;
+      for (const ref of correlation.evidenceEventIds) {
+        const ev = intel.events().find((e) => e.id === ref);
+        const p = ev?.subject.executablePath;
+        if (!p) continue;
+        const linked = this.deps.store.findActiveByPath(p);
+        if (linked) this.deps.store.setFamilyKey(linked.id, correlation.familyKey);
+      }
+    }
+
+    // Retention sweep: cheap, runs per pass (bounded lifecycle).
+    this.deps.store.sweepRetention();
     if (created > 0 || updated > 0 || evidenceAttached > 0) {
       this.deps.audit({
         kind: 'incident_processing_pass',
@@ -411,19 +426,18 @@ export class IncidentOrchestrator {
       return fail(elig, this.containmentReason(elig, incident));
     }
 
-    const transition = this.deps.store.transition(incidentId, 'RESPONSE_IN_PROGRESS', 'operator-authorized containment starting (Phase D execution)');
-    if (transition && transition.ok === false) {
-      return fail('BLOCKED_ALREADY_DONE', `state transition refused: ${transition.reason}`);
-    }
-
     const response: IncidentResponse = {
       id: `rsp_${at.toString(36)}_${randomBytes(4).toString('hex')}`,
       action: 'CONTAIN',
       eligibility: 'ELIGIBLE',
       reason: 'operator-authorized containment via Phase D (credential + epoch + pinning verified inside Phase D)',
       evidenceRefs: incident.evidence.slice(-3).map((e) => e.id),
-      attempted: true,
-      attemptedAt: this.now(),
+      // `attempted` means Phase D EXECUTION was attempted — an approval-time
+      // refusal (wrong/unavailable credential) is not an execution attempt,
+      // and the incident stays AWAITING_OPERATOR so a retry with the real
+      // decision remains possible.
+      attempted: false,
+      attemptedAt: undefined,
       authorityEpoch: this.deps.credentialEpoch(),
       at,
     };
@@ -441,6 +455,19 @@ export class IncidentOrchestrator {
         this.deps.audit({ kind: 'incident_response_refused', incidentId, action: 'CONTAIN', eligibility: response.eligibility, reason: response.result, at: this.now() });
         return response;
       }
+
+      // The operator decision is PROVEN (credential verified by Phase D) —
+      // only now does the incident enter the execution state.
+      const transition = this.deps.store.transition(incidentId, 'RESPONSE_IN_PROGRESS', 'operator credential verified by Phase D — containment executing');
+      if (transition && transition.ok === false) {
+        response.eligibility = 'BLOCKED_ALREADY_DONE';
+        response.result = `state transition refused: ${transition.reason}`;
+        this.deps.store.recordResponse(incidentId, response);
+        this.deps.audit({ kind: 'incident_response_refused', incidentId, action: 'CONTAIN', eligibility: response.eligibility, reason: response.result, at: this.now() });
+        return response;
+      }
+      response.attempted = true;
+      response.attemptedAt = this.now();
 
       // Phase D executes the containment (pinning + identity + E-stop checks
       // inside Phase D are authoritative).

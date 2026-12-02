@@ -144,6 +144,8 @@ export interface ApprovalRequestView {
   surfaced: { at?: number; via?: ApprovalSurface };
   /** True when this action type may ever be auto-decided. */
   autoApprovable: boolean;
+  /** Operator-facing backend identity (no secrets, no tokens). */
+  backend?: { kind: string; ref: string; extra?: Record<string, unknown> };
   /** The decision token when the backend issued one. */
   issuedToken?: string;
   result?: Record<string, unknown>;

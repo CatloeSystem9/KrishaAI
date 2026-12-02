@@ -2,24 +2,34 @@
  * Krisha Service Worker — Offline UI Shell Cache
  *
  * Strategy:
- *  - App shell (JS/CSS/HTML/fonts/model) → Cache-first (served instantly offline)
+ *  - App shell (JS/CSS/HTML/fonts/model/globe textures) → Cache-first (served instantly offline)
  *  - API calls to /api/* → Network-only (fall through; never cached)
  *  - Everything else → Stale-while-revalidate
+ *
+ * ALL UI assets are same-origin now (fonts self-hosted in /fonts, globe
+ * textures in /globe) — there is no remote-origin dependency left, so the UI
+ * renders offline on the very first visit after caching, not just after a
+ * prior online session.
  *
  * Cache is versioned: bump CACHE_VERSION when deploying new builds so stale
  * assets are cleared automatically on the next SW activation.
  */
 
-const CACHE_VERSION = 'krisha-v1';
+const CACHE_VERSION = 'krisha-v3';
 const SHELL_CACHE  = `${CACHE_VERSION}-shell`;
 const FONT_CACHE   = `${CACHE_VERSION}-fonts`;
 
 // Assets that must be pre-cached for the UI to render offline.
 // Vite hashes file names, so we keep the top-level roots; dynamic assets
 // are added to the cache as they are fetched (see fetch handler below).
+// The Manrope files are listed explicitly so the UI font is available
+// offline on the very first visit, not only after a font request.
 const PRECACHE_URLS = [
   '/',
   '/index.html',
+  '/fonts/fonts.css',
+  '/fonts/Manrope-latin.woff2',
+  '/fonts/Manrope-latin-ext.woff2',
 ];
 
 // ─── Install ──────────────────────────────────────────────────────────────────
@@ -54,22 +64,15 @@ self.addEventListener('fetch', (event) => {
   // 1. Never intercept API calls — let them fail naturally when offline.
   if (url.pathname.startsWith('/api/')) return;
 
-  // 2. Google Fonts stylesheet & font files → stale-while-revalidate in font cache.
-  if (
-    url.hostname === 'fonts.googleapis.com' ||
-    url.hostname === 'fonts.gstatic.com'
-  ) {
-    event.respondWith(staleWhileRevalidate(request, FONT_CACHE));
-    return;
-  }
-
-  // 3. Same-origin assets (JS, CSS, images, VRM model, etc.) → cache-first.
+  // 2. Same-origin assets (JS, CSS, fonts, globe textures, VRM model, etc.)
+  //    → cache-first. Fonts and textures are self-hosted, so the whole UI
+  //    shell is same-origin and renders with zero network.
   if (url.origin === self.location.origin) {
     event.respondWith(cacheFirst(request, SHELL_CACHE));
     return;
   }
 
-  // 4. Everything else → network with cache fallback.
+  // 3. Everything else (there should be none left) → network with cache fallback.
   event.respondWith(networkWithCacheFallback(request, SHELL_CACHE));
 });
 

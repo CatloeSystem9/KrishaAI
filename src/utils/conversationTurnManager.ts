@@ -24,7 +24,61 @@
 
 export type TurnPhase = 'idle' | 'listening' | 'processing' | 'speaking';
 export type TurnOutcome = 'completed' | 'interrupted' | 'failed' | 'stale';
-export type TurnSource = 'text' | 'wake_word' | 'voice_followup' | 'transcribed';
+export type TurnSource = 'text' | 'wake_word' | 'voice_followup' | 'voice_session' | 'transcribed';
+
+/**
+ * The three logical states of the voice session (requirement §4).
+ *
+ *   WAKE_WORD_MODE        — Krisha waits for "Krisha"; no command is accepted.
+ *   CONTINUOUS_CONVERSATION — a session is open and waiting for the next
+ *                            command of the session (no wake word needed).
+ *   PROCESSING_RESPONSE   — a command of the session is being answered
+ *                            (generation or playback in flight).
+ */
+export type VoiceSessionState =
+  | 'WAKE_WORD_MODE'
+  | 'CONTINUOUS_CONVERSATION'
+  | 'PROCESSING_RESPONSE';
+
+/** Default number of commands one wake word unlocks. */
+export const DEFAULT_SESSION_COMMANDS = 2;
+
+/** Minimum length of an utterance that may be accepted as a session command. */
+export const MIN_SESSION_COMMAND_CHARS = 2;
+
+export interface VoiceSessionDiagnostics {
+  state: VoiceSessionState;
+  /** True while a session is open (a wake word was heard, session not closed). */
+  active: boolean;
+  sessionId: number;
+  /** Commands successfully accepted in the current session. */
+  commandCount: number;
+  maxCommands: number;
+  /** The command slot the session is waiting for (0 = none — session complete). */
+  awaitingCommand: number;
+  /** Epoch ms of the last accepted command (0 = none). */
+  lastCommandAt: number;
+  /** Number of sessions completed since start. */
+  completedSessions: number;
+  /** Why the last command was refused (empty = none). */
+  lastRefusal: VoiceCommandRefusal | null;
+}
+
+export type VoiceCommandRefusal =
+  | 'no_session'
+  | 'session_complete'
+  | 'busy'
+  | 'empty'
+  | 'too_short';
+
+export interface VoiceCommandAcceptance {
+  accepted: boolean;
+  /** Commands accepted in this session after this call. */
+  count: number;
+  /** True when this was the LAST command of the session. */
+  isFinal: boolean;
+  reason: VoiceCommandRefusal | null;
+}
 
 export interface TurnRecord {
   id: number;
@@ -64,6 +118,18 @@ export interface ConversationTurnManagerOptions {
   stopPlayback?: () => void;
 }
 
+interface VoiceSession {
+  id: number;
+  maxCommands: number;
+  commandCount: number;
+  /** The command slot the session waits for (0 = the session is complete). */
+  awaitingCommand: number;
+  /** The turn that carries the reply to the most recent command. */
+  commandTurnId: number | null;
+  startedAt: number;
+  lastCommandAt: number;
+}
+
 export class ConversationTurnManager {
   private nowFn: () => number;
   private stopPlayback: () => void;
@@ -80,6 +146,13 @@ export class ConversationTurnManager {
   private failedTurns = 0;
   private listeners = new Set<(phase: TurnPhase) => void>();
 
+  // ---- voice session (two-command conversational session) ----
+  private session: VoiceSession | null = null;
+  private sessionCounter = 0;
+  private completedSessions = 0;
+  private lastRefusal: VoiceCommandRefusal | null = null;
+  private sessionListeners = new Set<(d: VoiceSessionDiagnostics) => void>();
+
   constructor(options: ConversationTurnManagerOptions = {}) {
     this.nowFn = options.now ?? (() => Date.now());
     this.stopPlayback = options.stopPlayback ?? (() => undefined);
@@ -88,6 +161,13 @@ export class ConversationTurnManager {
   subscribe(listener: (phase: TurnPhase) => void): Unsubscribe {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Subscribe to voice-session state changes (content-free). */
+  subscribeVoiceSession(listener: (d: VoiceSessionDiagnostics) => void): Unsubscribe {
+    this.sessionListeners.add(listener);
+    listener(this.getVoiceSessionDiagnostics());
+    return () => this.sessionListeners.delete(listener);
   }
 
   // ------------------------------------------------------------ turn lifecycle
@@ -177,9 +257,12 @@ export class ConversationTurnManager {
     const source = this.current.source;
     this.endCurrent(interrupted ? 'interrupted' : 'completed');
     this.speechEndedAt = this.nowFn();
+    // The session closes ONLY after the reply to its last command finished —
+    // never while the answer is still being produced or spoken.
+    const sessionClosed = this.maybeCloseSession(turnId);
     // Voice-driven exchanges stay in conversation: while Step 3 still reports
     // an active conversation, listening continues without a wake word.
-    if (!interrupted && (source === 'wake_word' || source === 'voice_followup' || source === 'transcribed')) {
+    if (!interrupted && !sessionClosed && (source === 'wake_word' || source === 'voice_followup' || source === 'voice_session' || source === 'transcribed')) {
       this.liveContinuity = true;
     }
     return true;
@@ -190,6 +273,20 @@ export class ConversationTurnManager {
     if (!this.isCurrent(turnId) || !this.current) return;
     this.endCurrent('failed');
     this.current = null;
+    this.emit();
+  }
+
+  /**
+   * Complete a turn that finished WITHOUT playback (e.g. the offline reply
+   * path): the turn ends honestly as "completed" instead of staying open.
+   */
+  completeTurn(turnId: number): void {
+    if (!this.isCurrent(turnId) || !this.current) return;
+    this.endCurrent('completed');
+    this.current = null;
+    // A session command answered without speech still completes the session
+    // once its last command was accepted.
+    this.maybeCloseSession(turnId);
     this.emit();
   }
 
@@ -217,6 +314,133 @@ export class ConversationTurnManager {
     return null;
   }
 
+  // ------------------------------------------------------- voice session (2 cmds)
+
+  /**
+   * A wake word was heard: open a FRESH conversational session.
+   *
+   * The counter always restarts at zero — a new wake word means a new
+   * session. The session stays open until its last command has been answered,
+   * then Krisha returns to wake-word mode.
+   */
+  openVoiceSession(maxCommands: number = DEFAULT_SESSION_COMMANDS): number {
+    this.sessionCounter += 1;
+    this.lastRefusal = null;
+    this.session = {
+      id: this.sessionCounter,
+      maxCommands: Math.max(1, maxCommands),
+      commandCount: 0,
+      awaitingCommand: 1,
+      commandTurnId: null,
+      startedAt: this.nowFn(),
+      lastCommandAt: 0,
+    };
+    this.emitSession();
+    return this.session.id;
+  }
+
+  /**
+   * Accept a user command as the next command of the active session.
+   *
+   * The counter is incremented ONLY here — after a real utterance was
+   * recognised and accepted. The wake word itself, Krisha's acknowledgement,
+   * Krisha's own speech, empty results and background noise never reach this
+   * method (the listener drops them before they get here).
+   *
+   * The busy check lives in `canAcceptSessionCommand()` and MUST be run
+   * BEFORE the turn is opened — opening a turn moves it to "processing",
+   * which is exactly what "busy" would look like.
+   */
+  acceptVoiceCommand(text: string, turnId: number | null = null): VoiceCommandAcceptance {
+    const session = this.session;
+    if (!session) return this.refuse('no_session');
+    if (session.awaitingCommand === 0) return this.refuse('session_complete');
+    if (!text || !text.trim()) return this.refuse('empty');
+    // A too-short utterance is noise, not a command — it never consumes a slot.
+    if (text.trim().length < MIN_SESSION_COMMAND_CHARS) return this.refuse('too_short');
+
+    session.commandCount += 1;
+    session.lastCommandAt = this.nowFn();
+    session.awaitingCommand =
+      session.commandCount < session.maxCommands ? session.commandCount + 1 : 0;
+    if (turnId !== null) session.commandTurnId = turnId;
+    this.lastRefusal = null;
+    this.emitSession();
+    return {
+      accepted: true,
+      count: session.commandCount,
+      isFinal: session.commandCount >= session.maxCommands,
+      reason: null,
+    };
+  }
+
+  /**
+   * Whether a command may be accepted RIGHT NOW.
+   *
+   * False while a response is still in flight (generation or playback) — such
+   * an utterance is NOT a command and must not consume a command slot.
+   * With `text`, a too-short (noise) utterance is refused as well.
+   */
+  canAcceptSessionCommand(text?: string): boolean {
+    if (!this.session || this.session.awaitingCommand === 0) return false;
+    if (text !== undefined && text.trim().length < MIN_SESSION_COMMAND_CHARS) return false;
+    if (
+      this.current &&
+      this.current.outcome === 'ongoing' &&
+      (this.current.phase === 'processing' || this.current.phase === 'speaking')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /** Bind the turn that carries the reply to the most recent command. */
+  bindCommandTurn(turnId: number): void {
+    if (this.session) this.session.commandTurnId = turnId;
+  }
+
+  /** True while the session waits for the next command. */
+  isAwaitingSessionCommand(): boolean {
+    return !!this.session && this.session.awaitingCommand > 0;
+  }
+
+  /** Close the session explicitly (manual stop, wake word disabled, …). */
+  closeVoiceSession(): void {
+    if (!this.session) return;
+    this.session = null;
+    this.liveContinuity = false;
+    this.emitSession();
+  }
+
+  getVoiceSessionState(): VoiceSessionState {
+    const session = this.session;
+    if (!session) return 'WAKE_WORD_MODE';
+    if (session.awaitingCommand === 0) return 'PROCESSING_RESPONSE';
+    if (
+      this.current &&
+      this.current.outcome === 'ongoing' &&
+      (this.current.phase === 'processing' || this.current.phase === 'speaking')
+    ) {
+      return 'PROCESSING_RESPONSE';
+    }
+    return 'CONTINUOUS_CONVERSATION';
+  }
+
+  getVoiceSessionDiagnostics(): VoiceSessionDiagnostics {
+    const session = this.session;
+    return {
+      state: this.getVoiceSessionState(),
+      active: !!session,
+      sessionId: session?.id ?? 0,
+      commandCount: session?.commandCount ?? 0,
+      maxCommands: session?.maxCommands ?? DEFAULT_SESSION_COMMANDS,
+      awaitingCommand: session?.awaitingCommand ?? 0,
+      lastCommandAt: session?.lastCommandAt ?? 0,
+      completedSessions: this.completedSessions,
+      lastRefusal: this.lastRefusal,
+    };
+  }
+
   // ----------------------------------------------------- live continuity window
 
   /** Voice exchanges open the no-wake-word continuity window. */
@@ -229,6 +453,10 @@ export class ConversationTurnManager {
   /** Whether a live follow-up may be accepted right now. */
   canAcceptLiveFollowUp(text: string): boolean {
     if (!this.liveContinuity) return false;
+    // While a voice session is open the SESSION path owns the commands — the
+    // free-form follow-up path must not run beside it (one utterance, one
+    // command, never two).
+    if (this.session) return false;
     if (this.current && this.current.outcome === 'ongoing') return false; // mid-turn
     if (!text || text.trim().length < LIVE_FOLLOWUP_MIN_CHARS) return false; // noise
     if (this.nowFn() - this.speechEndedAt < LIVE_FOLLOWUP_GRACE_MS) return false; // echo tail
@@ -264,6 +492,10 @@ export class ConversationTurnManager {
       this.emit();
     }
     this.liveContinuity = false;
+    if (this.session) {
+      this.session = null;
+      this.emitSession();
+    }
   }
 
   getPhase(): TurnPhase {
@@ -291,11 +523,50 @@ export class ConversationTurnManager {
 
   dispose(): void {
     this.listeners.clear();
+    this.sessionListeners.clear();
     this.history = [];
     this.current = null;
+    this.session = null;
   }
 
   // ------------------------------------------------------------------ internals
+
+  /** Refuse a command without touching the counter. */
+  private refuse(reason: VoiceCommandRefusal): VoiceCommandAcceptance {
+    this.lastRefusal = reason;
+    return { accepted: false, count: this.session?.commandCount ?? 0, isFinal: false, reason };
+  }
+
+  /**
+   * Close the session when its LAST command has been answered.
+   * Returns true when the session was closed by this call.
+   */
+  private maybeCloseSession(turnId: number): boolean {
+    const session = this.session;
+    if (!session) return false;
+    if (session.commandCount < session.maxCommands) return false;
+    if (session.awaitingCommand !== 0) return false;
+    // Only the reply to the last command closes the session — an unrelated
+    // turn finishing early must never close it prematurely.
+    if (session.commandTurnId !== turnId) return false;
+    this.session = null;
+    this.completedSessions += 1;
+    // Back to wake-word mode: the free-form no-wake-word window closes too.
+    this.liveContinuity = false;
+    this.emitSession();
+    return true;
+  }
+
+  private emitSession(): void {
+    const diagnostics = this.getVoiceSessionDiagnostics();
+    for (const listener of [...this.sessionListeners]) {
+      try {
+        listener(diagnostics);
+      } catch {
+        // a broken subscriber never breaks the session flow
+      }
+    }
+  }
 
   private isCurrent(turnId: number): boolean {
     return !!this.current && this.current.id === turnId && this.current.outcome === 'ongoing';

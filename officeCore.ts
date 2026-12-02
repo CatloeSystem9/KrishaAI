@@ -121,7 +121,15 @@ function ensureWritableTarget(full: string, overwrite: boolean): void {
 }
 
 async function loadExcelJs(): Promise<typeof import('exceljs')> {
-  return await import('exceljs');
+  // ExcelJS is CommonJS: Node exposes it as `default` (+ `module.exports`),
+  // NOT as the named export `Workbook`. Returning the namespace object made
+  // `new ExcelJS.Workbook()` throw "ExcelJS.Workbook is not a constructor".
+  // Unwrap `default` exactly like loadPptxGenJs() does below.
+  const mod = await import('exceljs');
+  return (
+    (mod as unknown as { default?: typeof import('exceljs') }).default ??
+    (mod as unknown as typeof import('exceljs'))
+  );
 }
 
 async function loadPptxGenJs(): Promise<typeof import('pptxgenjs').default> {

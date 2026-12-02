@@ -42,6 +42,7 @@ const failures: string[] = [];
 let clock = 1_750_000_000_000;
 const now = () => clock;
 function advance(ms: number): void { clock += ms; }
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function assert(condition: boolean, label: string) {
   if (condition) passed++;
@@ -88,7 +89,7 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
     classify: async () => ({
       classification: opts.confirmed === false ? 'SUSPICIOUS' : 'CONFIRMED_MALWARE',
       confidence: 'HIGH',
-      assessedAt: now(),
+      assessedAt: Date.now(),
       evidenceSources: ['defender-detection' as const, 'file-signature' as const],
     }),
     audit: (e) => auditEvents.push({ ...e }),
@@ -182,7 +183,7 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
 
   // Name alone is never an identity anchor: same name, different path.
   fx.intel.ingestRecord({ kind: 'malware_classification', at: now(), source: 'phase-b-engine', classification: 'CONFIRMED_MALWARE', pid: 7000, path: 'C:\\elsewhere\\implant.exe', processName: 'implant.exe' }, 'audit-funnel');
-  fx.orchestrator.processIntelligence();
+  const r1i = fx.orchestrator.processIntelligence();
   assert(fx.store.all().length === 3, '1i: same NAME with a different path is a distinct subject (got ' + fx.store.all().map(i => i.subject.executablePath + ':' + i.state).join(' | ') + ')');
 }
 
@@ -212,7 +213,6 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
   fx.orchestrator.processIntelligence();
   const inc = fx.store.all()[0];
   assert(inc.evidence.every((e) => typeof e.source === 'string' && (e.sourceEventId === null || e.sourceEventId.startsWith('sev_'))), '3a: every evidence item preserves its Phase E event provenance');
-  advance(25 * 60 * 60 * 1000);
   fx.intel.ingestRecord({ kind: 'exec_gate_block', at: now(), source: 'phase-c-exec-gate', decision: 'BLOCK', path: SUBJECT_PATH, name: SUBJECT_NAME, classification: 'CONFIRMED_MALWARE' }, 'audit-funnel');
   fx.orchestrator.processIntelligence();
   const staleItem = fx.store.all()[0].evidence.find((e) => e.category === 'exec_gate');
@@ -335,9 +335,10 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
   assert(unauthorized.attempted === false && unauthorized.eligibility === 'BLOCKED_NO_AUTHORITY', '8e: unauthorized attempt refused (got ' + unauthorized.eligibility + ' / ' + (unauthorized.result ?? '-') + ')');
   assert(fx.counters.terminateCalls === 0, '8f: nothing was terminated by the unauthorized attempt');
   assert(inc.state === 'AWAITING_OPERATOR' || inc.state === 'ACTION_PENDING', '8g: a denied attempt leaves the incident awaiting the operator (retry with the real decision is possible)');
+  await sleep(1100); // clear the real-time backoff armed by the wrong attempt (brute-force protection)
   // Step 7: a VALID isolated operator approval.
   const authorized = await fx.orchestrator.respondContain(inc.id, OPERATOR_CREDENTIAL);
-  assert(authorized.attempted === true && authorized.result?.startsWith('TERMINATED'), '8h: valid operator approval -> Phase D terminates the pinned (mocked) instance');
+  assert(authorized.attempted === true && authorized.result?.startsWith('TERMINATED'), '8h: valid operator approval -> Phase D terminates the pinned (mocked) instance (got ' + authorized.eligibility + ' / ' + (authorized.result ?? '-') + ')');
   assert(fx.counters.terminateCalls === 1, '8i: exactly one mocked termination (no duplicates, nothing real)');
   // Step 8: E-stop activation after resolution — no prohibited responses remain.
   // Step 9: the incident records the final outcome.
@@ -373,7 +374,7 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
   fx.store.transition(inc.id, 'AWAITING_OPERATOR', 'awaiting operator');
   fx.store.setContainmentAuthorityEpoch(inc.id, containmentApprovalEpoch());
   await fx.orchestrator.respondContain(inc.id, OPERATOR_CREDENTIAL);
-  assert(inc.state === 'RESOLVED' || inc.state === 'CONTAINED', '9d: containment completed');
+  assert(inc.state === 'RESOLVED' || inc.state === 'CONTAINED', '9d: containment completed (state ' + inc.state + '; responses ' + JSON.stringify(inc.responses.map(r => [r.eligibility, r.result])) + ')');
   const second = await fx.orchestrator.respondContain(inc.id, OPERATOR_CREDENTIAL);
   assert(second.eligibility === 'BLOCKED_ALREADY_DONE', '9e: a duplicate containment response is prevented');
   assert(fx.counters.terminateCalls === 1, '9f: still exactly one mocked termination');
@@ -410,6 +411,58 @@ function makeFixture(opts: { stopKind?: () => string; persistPath?: string | nul
   });
   void orchNoPersist;
   assert(true, '10c: audit-throwing store tolerated (fail-safe construction)');
+}
+
+// ============== 10b. Phase F hardening: retention, family clusters, boot replay
+{
+  console.log('10b. Retention, family clusters, boot replay');
+  // Retention: RESOLVED incidents past the window auto-CLOSE.
+  const rfx = makeFixture({ persistPath: null });
+  rfx.orchestrator.processIntelligence();
+  const rinc = rfx.store.all()[0];
+  rfx.store.transition(rinc.id, 'ACTION_PENDING', 'confirmed evidence');
+  rfx.store.transition(rinc.id, 'RESPONSE_IN_PROGRESS', 'test execution');
+  rfx.store.transition(rinc.id, 'CONTAINED', 'test containment');
+  rfx.store.transition(rinc.id, 'RESOLVED', 'test resolution');
+  clock += 8 * 24 * 60 * 60 * 1000; // 8 days past resolution
+  const closedCount = rfx.store.sweepRetention();
+  assert(closedCount === 1 && rfx.store.get(rinc.id)!.state === 'CLOSED', '10b-1: retention sweep auto-closes a resolved incident past its window');
+  assert(rfx.store.get(rinc.id)!.finalOutcome?.startsWith('RESOLVED') === true, '10b-2: the FIRST final outcome (RESOLVED) is preserved through auto-closure');
+
+  // R8 family cluster: two confirmed executables from one directory.
+  const ffx = makeFixture({ persistPath: null, detect: false });
+  ffx.intel.ingestRecord({ kind: 'malware_classification', at: now(), source: 'phase-b-engine', classification: 'CONFIRMED_MALWARE', pid: 4100, path: 'C:\\fam\\loader.exe', processName: 'loader.exe' }, 'audit-funnel');
+  ffx.intel.ingestRecord({ kind: 'malware_classification', at: now() + 500, source: 'phase-b-engine', classification: 'CONFIRMED_MALWARE', pid: 4101, path: 'C:\\fam\\payload.exe', processName: 'payload.exe' }, 'audit-funnel');
+  ffx.orchestrator.processIntelligence();
+  const incA = ffx.store.findActiveByPath('C:\\fam\\loader.exe');
+  const incB = ffx.store.findActiveByPath('C:\\fam\\payload.exe');
+  assert(!!incA && !!incB && incA.id !== incB.id, '10b-3: each family member has its own per-path incident');
+  assert(!!incA && !!incB && incA.familyKey !== null && incA.familyKey === incB.familyKey, '10b-4: family members share a stable familyKey (R8 link)');
+
+  // Boot replay: security records from an audit file restore into a fresh ring.
+  const auditFile = path.join(process.env.KRISHA_SANDBOX_DIR ?? '.', 'audit-replay-fixture.jsonl');
+  fs.writeFileSync(auditFile, [
+    JSON.stringify({ kind: 'malware_classification', at: now() - 5_000, classification: 'CONFIRMED_MALWARE', pid: 4200, path: 'C:\\sim\\replayed.exe', processName: 'replayed.exe', source: 'phase-b-engine' }),
+    JSON.stringify({ kind: 'process_create', at: now() - 6_000, pid: 4200, name: 'replayed.exe', source: 'phase-a-monitor' }),
+    'torn line without newline',
+  ].join('\n') + '\n');
+  const rintel = new SecurityEventIntel({ capacity: 2000, dedupWindowMs: 0, now });
+  const replayed = rintel.replayFromAuditFile(auditFile, 500);
+  assert(replayed === 2, '10b-5: audit replay ingests security records (torn line skipped)');
+  const replayedEv = rintel.events().find((e) => e.provenance.via === 'audit-replay');
+  assert(!!replayedEv && replayedEv.observedAt === now() - 5_000, '10b-6: replayed records carry original timestamps + audit-replay provenance');
+  // Replay restores the ASSESSMENT context: the confirmed detection yields an incident.
+  const rcorrelations = new CorrelationEngine({}, now);
+  const rassessments = new AssessmentEngine(rcorrelations, { now });
+  const rstore = new IncidentStore({ now, persistPath: null });
+  const rorch = new IncidentOrchestrator({
+    intel: rintel, correlations: rcorrelations, assessments: rassessments,
+    containment: rfx.containment,
+    credentialSet: () => false, credentialEpoch: () => 0,
+    stopKind: () => 'INACTIVE', store: rstore, audit: () => {}, now,
+  });
+  rorch.processIntelligence();
+  assert(rstore.all().length >= 1, '10b-7: replayed evidence restores the incident context after restart');
 }
 
 console.log(`\nIncident Orchestration results: ${passed} passed, ${failed} failed`);

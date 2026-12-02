@@ -32,6 +32,9 @@ const DEFAULTS = {
   maxTransitionsPerIncident: 64,
   maxResponsesPerIncident: 24,
   staleEvidenceMs: 24 * 60 * 60 * 1000,
+  /** RESOLVED incidents older than this are auto-CLOSED by the retention
+   *  sweep (bounded lifecycle; the E5 audit retains the full history). */
+  resolvedRetentionMs: 7 * 24 * 60 * 60 * 1000,
 };
 
 const SCHEMA = 1;
@@ -56,6 +59,7 @@ export class IncidentStore {
     maxAssessmentsPerIncident: number;
     maxTransitionsPerIncident: number;
     maxResponsesPerIncident: number;
+    resolvedRetentionMs: number;
   };
   private readonly incidents = new Map<string, Incident>();
   private readonly now: () => number;
@@ -70,6 +74,7 @@ export class IncidentStore {
       maxArchived: options.maxArchived ?? DEFAULTS.maxArchived,
       maxEvidencePerIncident: options.maxEvidencePerIncident ?? DEFAULTS.maxEvidencePerIncident,
       staleEvidenceMs: options.staleEvidenceMs ?? DEFAULTS.staleEvidenceMs,
+      resolvedRetentionMs: options.resolvedRetentionMs ?? DEFAULTS.resolvedRetentionMs,
       maxAssessmentsPerIncident: DEFAULTS.maxAssessmentsPerIncident,
       maxTransitionsPerIncident: DEFAULTS.maxTransitionsPerIncident,
       maxResponsesPerIncident: DEFAULTS.maxResponsesPerIncident,
@@ -77,6 +82,25 @@ export class IncidentStore {
     this.now = options.now ?? Date.now;
     this.audit = options.audit;
     this.persistPath = options.persistPath ?? null;
+  }
+
+  // ------------------------------------------------------------- retention
+
+  /** Retention sweep: RESOLVED incidents older than `resolvedRetentionMs`
+   *  are auto-CLOSED (bounded lifecycle — full history stays in the E5
+   *  audit). Cheap; called from processing passes. */
+  sweepRetention(): number {
+    const nowMs = this.now();
+    let closed = 0;
+    for (const inc of this.incidents.values()) {
+      if (inc.state !== 'RESOLVED') continue;
+      const resolvedAt = inc.transitions.find((t) => t.to === 'RESOLVED')?.at ?? inc.updatedAt;
+      if (nowMs - resolvedAt >= this.opts.resolvedRetentionMs) {
+        const r = this.transition(inc.id, 'CLOSED', 'retention policy: resolved incident past its retention window (history retained in the E5 audit)');
+        if (r && r.ok) closed++;
+      }
+    }
+    return closed;
   }
 
   // ------------------------------------------------------------ persistence
@@ -173,6 +197,7 @@ export class IncidentStore {
       finalOutcome: null,
       containmentAuthorityEpoch: null,
       pendingOperatorDecision: null,
+      familyKey: null,
     };
     inc.transitions.push({ from: 'DETECTED', to: 'DETECTED', reason: 'incident created from correlated security evidence', at: this.now() });
     this.incidents.set(inc.id, inc);
@@ -331,6 +356,24 @@ export class IncidentStore {
     if (!inc) return;
     inc.pendingOperatorDecision = decision;
     inc.updatedAt = this.now();
+    this.persist();
+  }
+
+  /** R8 family link: incidents sharing a malware-family directory are
+   *  marked with a stable familyKey (visible in operator status). */
+  setFamilyKey(incidentId: string, familyKey: string): void {
+    const inc = this.incidents.get(incidentId);
+    if (!inc || inc.familyKey === familyKey) return;
+    inc.familyKey = familyKey;
+    inc.updatedAt = this.now();
+    this.audit?.({
+      kind: 'incident_orchestration',
+      incidentId,
+      op: 'family_linked',
+      detail: familyKey,
+      state: inc.state,
+      at: this.now(),
+    });
     this.persist();
   }
 

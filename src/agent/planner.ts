@@ -13,6 +13,7 @@ import { detectAndParseAppLaunchCommand } from '../utils/appLauncher';
 import { parseFileCommand } from '../utils/fileSystemAccess';
 import { isLocationIntent } from '../utils/locationService';
 import { isKnownKey, isKnownModifier } from './computer/keyboardTypes';
+import { looksLikeReminderRequest } from './reminders/reminderParser';
 
 export const REPORT_CLAUSE_RE =
   /\b(?:tell\s+me|report|summarize|let\s+me\s+know|what\s+(?:is|was)\s+the\s+result|the\s+result)\b/i;
@@ -222,6 +223,65 @@ export function classifySystemIntent(clause: string): StepClassification | null 
 
 export function isSystemIntent(text: string): boolean {
   return classifySystemIntent(text) !== null;
+}
+
+/**
+ * Reminder & alarm intents (Reminders & Alarms).
+ *
+ * The classifier decides only THAT a clause is a reminder request and hands
+ * the user's own words to the deterministic server-side parser. It never
+ * resolves a time itself — deciding when an alarm rings is exactly the job a
+ * language model must not do.
+ */
+export function classifyReminderIntent(text: string): StepClassification | null {
+  const clean = text.trim();
+  if (!clean) return null;
+  if (!looksLikeReminderRequest(clean)) return null;
+
+  const lower = clean.toLowerCase();
+
+  if (/\b(?:cancel|delete|remove|drop|clear|get\s+rid\s+of)\b/.test(lower)) {
+    return {
+      toolName: 'reminder.cancel',
+      capability: 'reminder.cancel',
+      description: `Cancel the reminder: "${clean.slice(0, 60)}"`,
+      input: { text: clean },
+    };
+  }
+  if (/\b(?:mark|complete|finish|done|check\s+off|tick\s+off)\b/.test(lower)) {
+    return {
+      toolName: 'reminder.complete',
+      capability: 'reminder.complete',
+      description: `Mark the reminder as done: "${clean.slice(0, 60)}"`,
+      input: { text: clean },
+    };
+  }
+  if (/\b(?:reschedule|postpone|push\s+back|bring\s+forward|change|move|shift|delay)\b/.test(lower)) {
+    return {
+      toolName: 'reminder.update',
+      capability: 'reminder.update',
+      description: `Reschedule the reminder: "${clean.slice(0, 60)}"`,
+      input: { text: clean },
+    };
+  }
+  if (/^(?:please\s+)?(?:list|show|display|what|which)\b/.test(lower)) {
+    return {
+      toolName: 'reminder.list',
+      capability: 'reminder.list',
+      description: 'List the scheduled reminders',
+      input: {},
+    };
+  }
+  return {
+    toolName: 'reminder.create',
+    capability: 'reminder.create',
+    description: `Schedule the reminder: "${clean.slice(0, 60)}"`,
+    input: { text: clean },
+  };
+}
+
+export function isReminderIntent(text: string): boolean {
+  return classifyReminderIntent(text) !== null;
 }
 
 export interface StepClassification {
@@ -557,7 +617,9 @@ export function classifySpreadsheetIntent(clause: string): StepClassification | 
   }
 
   // Read: "read/show the spreadsheet budget.xlsx" or a bare xlsx path.
-  if ((m = clean.match(/^(?:read|show|open)\s+(?:the\s+|my\s+)?(?:excel|spreadsheet|xlsx\s+file)\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls)))$/i)) ||
+  // ("open X.xlsx" intentionally stays with the filesystem layer — that opens
+  // the workbook in Excel rather than reading its data into chat.)
+  if ((m = clean.match(/^(?:read|show)\s+(?:the\s+|my\s+)?(?:excel|spreadsheet|xlsx\s+file)\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls)))$/i)) ||
       (m = clean.match(/^read\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls)))$/i))) {
     const path = (m[1] ?? m[2] ?? '').trim();
     if (!path) return null;
@@ -572,8 +634,8 @@ export function classifySpreadsheetIntent(clause: string): StepClassification | 
   const createMatch = clean.match(/^(?:create|make|build|new|generate)\s+(?:an?\s+|the\s+)?(?:excel|spreadsheet|xlsx)(?:\s+file)?\s*(.*)$/i);
   if (createMatch) {
     const rest = (createMatch[1] ?? '').trim();
-    // "about X" → content generation (online research + local file).
-    const aboutMatch = rest.match(/^(?:(?:named|called)\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls))?|([\w\-.]+\.(?:xlsx|xls)))\s*)?(?:about|on the topic of|with data (?:about|on))\s+(.+)$/i);
+    // "about X" / "of X" → content generation (online research + local file).
+    const aboutMatch = rest.match(/^(?:(?:named|called)\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls))?|([\w\-.]+\.(?:xlsx|xls)))\s*)?(?:about|on the topic of|with data (?:about|on)|of)\s+(.+)$/i);
     if (aboutMatch) {
       const path = (aboutMatch[1] ?? aboutMatch[2] ?? aboutMatch[3] ?? '').trim();
       const topic = aboutMatch[4].trim();
@@ -667,6 +729,79 @@ export function isPresentationIntent(text: string): boolean {
 }
 
 /**
+ * Code-review intent (bug hunting in code files). Conservative: the clause
+ * must contain an explicit bug/review verb ("find bugs in X", "review X for
+ * bugs", "check my code"), so ordinary chat and file searches are never
+ * hijacked. The target may be a file or folder; optional focus after "for".
+ */
+export function classifyCodeReviewIntent(clause: string): StepClassification | null {
+  const text = clause.trim();
+  if (!text) return null;
+
+  let m: RegExpMatchArray | null;
+
+  // "find bugs in server.ts" / "check src/agent for bugs" / "look for bugs in my code"
+  if ((m = text.match(/^(?:find|look\s+for|hunt(?:\s+for)?|check)\s+(?:the\s+)?(?:bugs?|issues?|problems?|errors?)\s+(?:in|on|at|under)\s+(.+)$/i))) {
+    const target = m[1].trim().replace(/[.?!]+$/, '');
+    if (!target) return null;
+    return {
+      toolName: 'code.review',
+      capability: 'code.review',
+      description: `Find bugs in ${target.slice(0, 60)}`,
+      input: { path: target },
+    };
+  }
+
+  // "review server.ts" / "review src/agent for bugs" / "review the code in X for security bugs"
+  if ((m = text.match(/^review\s+(?:the\s+|my\s+)?(?:code\s+(?:in|of)\s+)?(.+?)(?:\s+for\s+((?:bugs?|issues?|problems?|errors?|security|crashes?|memory).*))?$/i))) {
+    const target = m[1].trim().replace(/^["']|["']$/g, '').replace(/[.?!]+$/, '');
+    if (!target) return null;
+    // "review the situation" is ordinary chat, not a code review — require a
+    // code-ish target: a known extension, a path separator, or a code word.
+    const codeish = /\.[a-z0-9]{1,5}$/i.test(target) || /[\\/]/.test(target) || /\b(code|app|project|src|lib|server|client|api|module|component|service)\b/i.test(target);
+    if (!codeish) return null;
+    const focus = m[2] ? m[2].trim() : undefined;
+    return {
+      toolName: 'code.review',
+      capability: 'code.review',
+      description: `Review ${target.slice(0, 60)}${focus ? ` (focus: ${focus.slice(0, 40)})` : ' for bugs'}`,
+      input: { path: target, ...(focus ? { focus } : {}) },
+    };
+  }
+
+  // "what bugs are in X" / "are there any bugs in X"
+  if ((m = text.match(/^(?:what|which)\s+bugs?\s+(?:are\s+)?(?:there\s+)?in\s+(.+)$/i)) || (m = text.match(/^are\s+there\s+any\s+(?:bugs?|issues?)\s+in\s+(.+)$/i))) {
+    const target = m[1].trim().replace(/[.?!]+$/, '');
+    if (!target) return null;
+    return {
+      toolName: 'code.review',
+      capability: 'code.review',
+      description: `Find bugs in ${target.slice(0, 60)}`,
+      input: { path: target },
+    };
+  }
+
+  // "debug server.ts" / "debug my code"
+  if ((m = text.match(/^debug\s+(?:the\s+|my\s+)?(.+)$/i))) {
+    const target = m[1].trim().replace(/[.?!]+$/, '');
+    const codeish = /\.[a-z0-9]{1,5}$/i.test(target) || /[\\/]/.test(target) || /\b(code|app|project|src|lib|server|client|api|module|component|service)\b/i.test(target);
+    if (!target || !codeish) return null;
+    return {
+      toolName: 'code.review',
+      capability: 'code.review',
+      description: `Debug ${target.slice(0, 60)} — scan for bugs`,
+      input: { path: target },
+    };
+  }
+
+  return null;
+}
+
+export function isCodeReviewIntent(text: string): boolean {
+  return classifyCodeReviewIntent(text) !== null;
+}
+
+/**
  * Diagnostic intent classification (Self-Diagnostics v1).
  * Conservative: matches explicit diagnostic queries ("check system health", "run diagnostics", "self-diagnostics").
  */
@@ -712,14 +847,37 @@ export function classifyStep(clause: string): StepClassification | null {
   const text = clause.trim();
   if (!text) return null;
 
-  // 0. Filesystem/application intents (Phase 9) — explicit verbs like
+  // 0. Reminder intents run FIRST: "remind me …" is explicit and must never
+  //    be hijacked by the filesystem / web / report detectors below. The time
+  //    itself is resolved by the deterministic server-side parser.
+  const reminderIntent = classifyReminderIntent(text);
+  if (reminderIntent) return reminderIntent;
+
+  // 0. Office intents (spreadsheet/presentation) run FIRST: their patterns
+  // require explicit office nouns ("spreadsheet/excel/xlsx/pptx/presentation/
+  // deck"), so they can never hijack ordinary clauses — but they must beat the
+  // generic filesystem "read <path>" detector ("read the spreadsheet X.xlsx"
+  // reads the workbook, it does not open it with an association).
+  const spreadsheetIntent = classifySpreadsheetIntent(text);
+  if (spreadsheetIntent) return spreadsheetIntent;
+  const presentationIntent = classifyPresentationIntent(text);
+  if (presentationIntent) return presentationIntent;
+
+  // 0.05 Code-review intents ("find bugs in X", "review X for bugs") —
+  // explicit bug/review verbs only; must beat the research/file detectors.
+  const codeReviewIntent = classifyCodeReviewIntent(text);
+  if (codeReviewIntent) return codeReviewIntent;
+
+  // 0.1 Filesystem/application intents (Phase 9) — explicit verbs like
   // "find X and open it" must win over the report-clause matcher, which
   // would otherwise fire on the word "report".
   const systemIntent = classifySystemIntent(text);
   if (systemIntent) return systemIntent;
 
-  // 1. Report step — the terminal conversational step.
-  if (REPORT_CLAUSE_RE.test(text) && text.split(/\s+/).length <= 8) {
+  // 1. Report step — the terminal conversational step. A clause naming a FILE
+  // ("open the report.pdf") is a file command, not a report request — the word
+  // "report" in a filename must not hijack it.
+  if (REPORT_CLAUSE_RE.test(text) && text.split(/\s+/).length <= 8 && !/\.[a-z0-9]{2,5}\b/i.test(text)) {
     return {
       toolName: 'chat.report',
       capability: 'communication.report',
@@ -754,14 +912,6 @@ export function classifyStep(clause: string): StepClassification | null {
   // 3.6 Keyboard-control intents.
   const keyboardIntent = classifyKeyboardIntent(text);
   if (keyboardIntent) return keyboardIntent;
-
-  // 3.65 Office intents (spreadsheet/presentation) — explicit office verbs
-  // only; must win over the file/web detectors ("read budget.xlsx" reads the
-  // workbook, it does not open it with an association).
-  const spreadsheetIntent = classifySpreadsheetIntent(text);
-  if (spreadsheetIntent) return spreadsheetIntent;
-  const presentationIntent = classifyPresentationIntent(text);
-  if (presentationIntent) return presentationIntent;
 
   // 3.7 Deep-research intents (additional Deep Research capability) — explicit
   // verbs, file targets stay on the filesystem detectors below.

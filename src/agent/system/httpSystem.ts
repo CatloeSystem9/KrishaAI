@@ -74,11 +74,14 @@ export class HttpAppBackend implements AppBackend {
   async discover(query?: string, force?: boolean): Promise<AppOp<DiscoveredApp[]>> {
     return post('/api/app/discover', { query, force });
   }
+  // requestedByOperator: agent launch steps originate from the user's own
+  // request ("open brave") — an execution-gate denial for UNKNOWN software is
+  // elevated to the approval surface instead of failing silently.
   async launchByName(name: string): Promise<AppOp<{ launched: string; target: string }>> {
-    return post('/api/app/launch', { name });
+    return post('/api/app/launch', { name, requestedByOperator: true });
   }
   async launchByPath(path: string): Promise<AppOp<{ launched: string; target: string }>> {
-    return post('/api/app/launch', { path });
+    return post('/api/app/launch', { path, requestedByOperator: true });
   }
   async status(name: string): Promise<AppOp<AppStatus>> {
     return post('/api/app/status', { name });
