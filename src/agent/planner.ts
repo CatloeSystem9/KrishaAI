@@ -802,6 +802,79 @@ export function isCodeReviewIntent(text: string): boolean {
 }
 
 /**
+ * Computer-achievement intent (goal runner) — a SCREEN TASK that must run
+ * closed-loop until it is verified: opening/using a desktop app together with
+ * an on-screen action ("open Calculator and do 1+1", "open Notepad and type
+ * hello"), or arithmetic in Calculator ("calculate 12*7 in calculator").
+ *
+ * Conservative: a bare "open <app>" stays on the existing application-launch
+ * path, and a reporting-only tail ("... and tell me the result") is not an
+ * action. These requests become ONE `computer.achieve` step so a successful
+ * single click/type can never be reported as the completed task.
+ */
+const SCREEN_TASK_ACTION_RE =
+  /\b(?:type|enter|click|double[-\s]?click|right[-\s]?click|press|scroll|drag|move|fill|select|copy|paste|save|close|minimi[sz]e|switch|focus|calculate|compute|solve|evaluate|work\s+out|add|subtract|multiply|divide|do)\b/i;
+const OPEN_AND_ACT_RE =
+  /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:open|launch|start|run)\s+(?:the\s+)?(?:app\s+)?([a-z0-9][a-z0-9 .+_-]{0,40}?)(?:\s+app|\s+application)?\s*(?:,|and(?:\s+then)?|then)\s+(.+)$/i;
+const CALC_ON_SCREEN_RE =
+  /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:do|calculate|compute|solve|evaluate|work\s+out)\s+(.+?)\s+(?:in|on|using|with|via)\s+(?:the\s+)?calc(?:ulator)?(?:\s+app)?[.?!]*$/i;
+const REPORT_ONLY_RE = /^(?:tell|report|summari[sz]e|let\s+me\s+know|show\s+me\s+the\s+result)\b/i;
+
+export function classifyComputerAchieveIntent(clause: string): StepClassification | null {
+  const text = clause.trim();
+  if (!text) return null;
+
+  const openAct = OPEN_AND_ACT_RE.exec(text);
+  if (openAct) {
+    const actionPart = (openAct[2] ?? '').trim();
+    if (actionPart && !REPORT_ONLY_RE.test(actionPart)) {
+      const looksLikeScreenAction = SCREEN_TASK_ACTION_RE.test(actionPart) || /\d\s*[-+*/]\s*\d/.test(actionPart);
+      if (looksLikeScreenAction) {
+        return {
+          toolName: 'computer.achieve',
+          capability: 'computer.achieve',
+          description: `Achieve on screen: ${text.slice(0, 80)}`,
+          input: { goal: text },
+        };
+      }
+    }
+  }
+
+  if (CALC_ON_SCREEN_RE.test(text) && /\d/.test(text)) {
+    return {
+      toolName: 'computer.achieve',
+      capability: 'computer.achieve',
+      description: `Calculate on screen: ${text.slice(0, 80)}`,
+      input: { goal: text },
+    };
+  }
+
+  const explicit = text.match(/^(?:use|control)\s+(?:the|my)\s+(?:computer|pc|desktop)\s+to\s+(.+)$/i);
+  if (explicit && SCREEN_TASK_ACTION_RE.test(explicit[1] ?? '')) {
+    return {
+      toolName: 'computer.achieve',
+      capability: 'computer.achieve',
+      description: `Achieve on screen: ${text.slice(0, 80)}`,
+      input: { goal: text },
+    };
+  }
+  return null;
+}
+
+/** Whole-request check (clauses may separate "open X" from "do Y"). */
+export function isComputerAchieveRequest(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (classifyComputerAchieveIntent(clean)) return true;
+  const clauses = splitIntoClauses(clean);
+  if (clauses.length >= 2) {
+    const first = classifyStep(clauses[0]);
+    if (first?.toolName === 'app.launch' && clauses.slice(1).some((c) => SCREEN_TASK_ACTION_RE.test(c))) return true;
+  }
+  return false;
+}
+
+/**
  * Diagnostic intent classification (Self-Diagnostics v1).
  * Conservative: matches explicit diagnostic queries ("check system health", "run diagnostics", "self-diagnostics").
  */
@@ -867,6 +940,13 @@ export function classifyStep(clause: string): StepClassification | null {
   // explicit bug/review verbs only; must beat the research/file detectors.
   const codeReviewIntent = classifyCodeReviewIntent(text);
   if (codeReviewIntent) return codeReviewIntent;
+
+  // 0.07 Screen TASKS ("open Calculator and do 1+1") run through the
+  // closed-loop goal runner as ONE verified step — before the single-action
+  // mouse/keyboard/app classifiers, so one successful primitive can never end
+  // the task. Bare "open <app>" is deliberately NOT matched here.
+  const achieveIntent = classifyComputerAchieveIntent(text);
+  if (achieveIntent) return achieveIntent;
 
   // 0.1 Filesystem/application intents (Phase 9) — explicit verbs like
   // "find X and open it" must win over the report-clause matcher, which
@@ -1025,6 +1105,25 @@ export class HeuristicPlanner implements Planner {
     const usableClauses = clauses.length > 0 ? clauses : [goal.rawInput];
     const steps: PlanStep[] = [];
     const now = Date.now();
+
+    // Screen TASK (e.g. "Open Calculator and do 1+1"): ONE closed-loop
+    // `computer.achieve` step owns observation, action, settling and
+    // independent verification. This runs before per-clause planning so a
+    // single click/type result can never finish the task on its own; the
+    // step's verified message becomes the final answer (agentCore summary).
+    const achieveGoalText = (goal.description || goal.rawInput).trim();
+    if (isComputerAchieveRequest(achieveGoalText)) {
+      steps.push({
+        id: `step_${now}_1`,
+        description: `Achieve on screen: ${achieveGoalText.slice(0, 80)}`,
+        toolName: 'computer.achieve',
+        capability: 'computer.achieve',
+        input: { goal: achieveGoalText },
+        status: 'pending',
+        attempts: 0,
+      });
+      return { goal, steps, createdAt: now, revision: 1, objective: goal.description };
+    }
 
     // Compound desktop tasks (≥2 computer-action clauses, nothing else) run
     // through the Phase 7 computer-use orchestrator as one closed-loop step.

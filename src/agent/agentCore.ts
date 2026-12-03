@@ -972,6 +972,16 @@ export class AgentCore {
     const failed = steps.filter((s) => s.status === 'failed').length;
     const cancelled = steps.filter((s) => s.status === 'cancelled').length;
 
+    // A screen task owns its own verification. The runner's honest, evidence
+    // based message IS the answer — never the generic step list and never a
+    // single primitive's success. SPF-screen it because it can quote on-screen
+    // text before it reaches conversation/memory.
+    const screenStep = steps.find((s) => s.toolName === 'computer.achieve' || s.capability === 'computer.achieve');
+    const screenMessage = screenStep ? (screenStep.result?.output as any)?.message : undefined;
+    if (screenStep && typeof screenMessage === 'string' && screenMessage.trim()) {
+      return spfScreenItem(screenMessage, 'agent:task-summary', task.id, 'summary').text;
+    }
+
     if (task.status === 'cancelled') {
       return `I stopped the task${completed > 0 ? ` after completing ${completed} of ${steps.length} steps` : ' before starting'}.${cancelled > 0 ? '' : ''}`;
     }
@@ -995,7 +1005,8 @@ export class AgentCore {
       // SPF EP-14 — the report feeds conversation and memory, so each
       // surfaced finding passes the Screen Privacy Firewall (per-line
       // redact/strip; clean findings are untouched).
-      const outputSummary = (step.result?.output as any)?.summary;
+      const output = (step.result?.output ?? {}) as any;
+      const outputSummary = typeof output.summary === 'string' ? output.summary : step.toolName === 'computer.achieve' ? output.message : undefined;
       if ((step.status === 'completed' || step.status === 'uncertain') && typeof outputSummary === 'string' && outputSummary.trim()) {
         const spfSummary = spfScreenItem(outputSummary, 'agent:task-summary', task.id, 'summary').text;
         line += `\n   → ${spfSummary.length > 220 ? spfSummary.slice(0, 217) + '...' : spfSummary}`;

@@ -571,6 +571,11 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   "/api/app/focus": { permission: "application.launch", stopBlock: true, rate: { group: "app", limit: 20, windowMs: 60_000 } },
   "/api/computer/mouse": { permission: "mouse.control", stopBlock: true, rate: { group: "computer", limit: 10, windowMs: 60_000 } },
   "/api/computer/keyboard": { permission: "keyboard.control", stopBlock: true, rate: { group: "computer", limit: 10, windowMs: 60_000 } },
+  // Read-only UI Automation snapshot (foreground window title/app + on-screen
+  // element names + virtual-screen bounds). Fixed internal script, no request
+  // input, 300-element cap; screen text is screen observation, so it carries
+  // screen.observation, halts under the emergency stop, and is rate-limited.
+  "/api/computer/uia-snapshot": { permission: "screen.observation", stopBlock: true, rate: { group: "uia-snapshot", limit: 240, windowMs: 60_000 } },
   "/api/browser/navigate": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
   "/api/browser/click": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
   "/api/browser/type": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
@@ -2903,9 +2908,17 @@ app.post("/api/vision/analyze", async (req, res) => {
   // visual decision that already ran for this request.
   let spfImageMeta: Record<string, unknown> | undefined;
   try {
-    const { image, question, activeWindowTitle } = req.body || {};
+    const { image, question, activeWindowTitle, responseFormat } = req.body || {};
+    // `responseFormat: "text"` is the computer-achieve adapter path: ONE call
+    // of the SAME Gemini waterfall returns the model's raw decision text.
+    // The default (JSON) path is unchanged. Both paths share the identical
+    // SPF image-transfer + visual-inspection gates below.
+    const textMode = responseFormat === "text";
     if (!image || typeof image !== "string") {
       return res.json({ fallback: true, reason: "no_image" });
+    }
+    if (textMode && (typeof question !== "string" || question.trim().length < 20 || question.length > 8000)) {
+      return res.json({ fallback: true, reason: "invalid_question" });
     }
 
     // Server-side rate limit: hard cap on cloud vision calls.
@@ -3031,17 +3044,41 @@ ${question ? `User question: "${question}"` : ""}`;
     // requests are never affected. SPF VISUAL: the coalesced request carries
     // the verified (possibly redacted) payload only.
     const visionStart = Date.now();
-    const analysis = await visionCoalescer.run(`${hashKey(base64ForModel)}|${question ?? ""}`, async () => {
-      const { text } = await generateContentWithFallback(ai, {
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64ForModel } }],
-          },
-        ],
-        responseMimeType: "application/json",
-        temperature: 0.2,
-      });
+    const analysis = await visionCoalescer.run(`${hashKey(base64ForModel)}|${textMode ? "text" : "json"}|${question ?? ""}`, async () => {
+      const { text } = await generateContentWithFallback(
+        ai,
+        textMode
+          ? {
+              contents: [
+                {
+                  role: "user",
+                  parts: [{ text: String(question) }, { inlineData: { mimeType: "image/jpeg", data: base64ForModel } }],
+                },
+              ],
+              temperature: 0.2,
+            }
+          : {
+              contents: [
+                {
+                  role: "user",
+                  parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64ForModel } }],
+                },
+              ],
+              responseMimeType: "application/json",
+              temperature: 0.2,
+            }
+      );
+
+      if (textMode) {
+        perf.recordModelCall({
+          at: Date.now(),
+          model: "vision-waterfall",
+          latencyMs: Date.now() - visionStart,
+          ok: Boolean(text && text.trim()),
+          via: "primary",
+        });
+        return { text: text ?? "" };
+      }
 
       let parsed: any;
       try {
@@ -3061,6 +3098,17 @@ ${question ? `User question: "${question}"` : ""}`;
 
     if (analysis?.fallback) {
       return res.json({ fallback: true, reason: analysis.reason, spfImage: spfImageMeta });
+    }
+
+    if (textMode) {
+      const text = typeof analysis?.text === "string" ? analysis.text : "";
+      if (!text.trim()) {
+        return res.json({ fallback: true, reason: "empty_model_output", spfImage: spfImageMeta });
+      }
+      // The decision text is a derived screen representation; screen it on the
+      // way back in exactly like the structured-analysis path below.
+      const screened = spfScreenItem(text, "gemini:vision-analyze:decision", undefined, "prompt").text;
+      return res.json({ text: screened, spfImage: spfImageMeta });
     }
 
     // SPF EP-1b — screen the cloud OCR result (a DERIVED representation of
@@ -3688,6 +3736,82 @@ app.post("/api/computer/keyboard", async (req, res) => {
       errorKind: timedOut ? "timeout" : "backend_failed",
       error: timedOut ? "Keyboard action timed out" : message.slice(0, 300),
     });
+  }
+});
+
+// ---- UI Automation snapshot (computer.achieve verification, read-only) ----
+// Fixed internal script: callers send NO script, NO args and NO element cap.
+// It only READS the foreground window: title, process name, virtual-screen
+// bounds and up to 300 named/identified elements (UI Automation). Runs through
+// the same persistent PowerShell worker as the mouse/keyboard primitives; the
+// E5 enforcement entry above applies (stop-block + screen.observation + rate).
+const UIA_SNAPSHOT_SCRIPT = `
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  if (-not ([System.Management.Automation.PSTypeName]'KrishaUia.Fg').Type) {
+    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using System.Text; namespace KrishaUia { public static class Fg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder t, int c); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i); } }'
+  }
+  $h = [KrishaUia.Fg]::GetForegroundWindow()
+  $bounds = @{ x = [KrishaUia.Fg]::GetSystemMetrics(76); y = [KrishaUia.Fg]::GetSystemMetrics(77); width = [KrishaUia.Fg]::GetSystemMetrics(78); height = [KrishaUia.Fg]::GetSystemMetrics(79) }
+  if ($h -eq [IntPtr]::Zero) {
+    @{ title = ''; app = ''; bounds = $bounds; elements = @() } | ConvertTo-Json -Depth 4 -Compress
+  } else {
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][KrishaUia.Fg]::GetWindowText($h, $sb, $sb.Capacity)
+    $procId = [uint32]0
+    [void][KrishaUia.Fg]::GetWindowThreadProcessId($h, [ref]$procId)
+    $app = ''
+    try { $app = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch { }
+    $elements = New-Object System.Collections.Generic.List[object]
+    try {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+      $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      $count = 0
+      foreach ($e in $all) {
+        if ($count -ge 300) { break }
+        try {
+          $c = $e.Current
+          $val = ''
+          try {
+            $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $val = [string]$vp.Current.Value
+            if ($val.Length -gt 4000) { $val = $val.Substring(0, 4000) }
+          } catch { }
+          if ($c.Name -or $c.AutomationId -or $val) {
+            $elements.Add(@{ id = [string]$c.AutomationId; name = [string]$c.Name; value = $val })
+            $count++
+          }
+        } catch { }
+      }
+    } catch { }
+    @{ title = $sb.ToString(); app = $app; bounds = $bounds; elements = $elements } | ConvertTo-Json -Depth 4 -Compress
+  }
+} catch {
+  @{ title = ''; app = ''; bounds = @{ x = 0; y = 0; width = 0; height = 0 }; elements = @(); error = [string]$_.Exception.Message } | ConvertTo-Json -Depth 4 -Compress
+} finally {
+  $ErrorActionPreference = $prevEap
+}
+`;
+
+app.post("/api/computer/uia-snapshot", async (_req, res) => {
+  try {
+    const stdout = await runMouseScript(UIA_SNAPSHOT_SCRIPT, MOUSE_PS_TIMEOUT_MS);
+    const line = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{") && l.endsWith("}"))
+      .pop();
+    if (!line) throw new Error("UIA snapshot produced no JSON");
+    const parsed = JSON.parse(line);
+    if (parsed && typeof parsed === "object" && parsed.error) {
+      return res.json({ success: false, error: String(parsed.error).slice(0, 300) });
+    }
+    res.json({ success: true, result: parsed });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 300) });
   }
 });
 

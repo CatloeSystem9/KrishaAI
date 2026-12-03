@@ -50,9 +50,9 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({ entries, history
   if (entries.length === 0 && !historyOpen) return null;
 
   return (
-    <div className={`relative w-full flex flex-col items-center ${isLightMode ? '' : 'pointer-events-none'}`}>
+    <div className={`relative w-full flex flex-col items-start ${isLightMode ? '' : 'pointer-events-none'}`}>
       {/* Live entries — newest at the bottom, previous lines shift upward. */}
-      <div className="flex flex-col items-center justify-end gap-1 w-full">
+      <div className="flex flex-col items-start justify-start gap-1.5 w-full">
         <AnimatePresence initial={false}>
           {entries.map((entry) => {
             const interactive = entry.sticky === true;
@@ -60,22 +60,24 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({ entries, history
               <motion.div
                 key={entry.id}
                 layout
-                initial={{ opacity: 0, y: 10, scale: 0.97 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -8, scale: 0.99, transition: { duration: 0.45, ease: 'easeIn' } }}
-                transition={{ duration: 0.35, ease: 'easeOut' }}
-                className={`pointer-events-auto flex items-center gap-2 max-w-[92%] sm:max-w-xl px-3 py-1 rounded-full ${
-                  interactive
-                    ? isLightMode
-                      ? 'bg-white/90 border border-slate-200 shadow-sm'
-                      : 'bg-[#070b16]/80 backdrop-blur-sm border border-white/[0.07]'
-                    : ''
+                initial={{ opacity: 0, x: -8, y: 6, scale: 0.98 }}
+                animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.98, transition: { duration: 0.4, ease: 'easeIn' } }}
+                transition={{ duration: 0.3, ease: 'easeOut' }}
+                className={`pointer-events-auto flex items-center gap-2 max-w-full px-3 py-1.5 rounded-xl backdrop-blur-md transition-colors ${
+                  isLightMode
+                    ? interactive
+                      ? 'bg-white/90 border border-slate-300/90 shadow-sm'
+                      : 'bg-white/75 border border-slate-200/80 shadow-xs'
+                    : interactive
+                    ? 'bg-[#070b16]/80 border border-white/[0.11] shadow-[0_4px_16px_rgba(0,0,0,0.35)]'
+                    : 'bg-[#070b16]/60 border border-white/[0.06]'
                 }`}
                 title={entry.text}
               >
                 <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${isLightMode && entry.kind === 'info' ? 'bg-blue-500' : KIND_DOT[entry.kind]}`} />
                 <span
-                  className={`text-[11px] leading-4 truncate ${
+                  className={`text-[11px] leading-4 line-clamp-2 ${
                     isLightMode ? (entry.kind === 'error' ? 'text-red-700' : 'text-slate-700') : KIND_STYLES[entry.kind]
                   }`}
                 >
@@ -99,18 +101,19 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({ entries, history
 
       {/* Session history toggle — the only persistent affordance. */}
       {(history.length > 0 || historyOpen) && (
-        <div className="mt-1 flex justify-end w-full pr-1">
+        <div className="mt-1.5 flex justify-start w-full">
           <button
             type="button"
             onClick={() => setHistoryOpen((v) => !v)}
-            className={`pointer-events-auto p-1.5 rounded-full transition-colors cursor-pointer ${
+            className={`pointer-events-auto flex items-center gap-1.5 px-2 py-1 rounded-full text-[10px] transition-colors cursor-pointer ${
               isLightMode
-                ? 'text-slate-400 hover:text-slate-600 hover:bg-slate-100'
-                : 'text-slate-500 hover:text-blue-300 hover:bg-white/[0.04]'
+                ? 'text-slate-500 hover:text-slate-700 bg-white/70 hover:bg-white border border-slate-200/80'
+                : 'text-slate-400 hover:text-blue-200 bg-[#070b16]/55 hover:bg-[#070b16]/80 border border-white/[0.06]'
             }`}
             title="Recent activity (this session)"
           >
-            <History className="w-3.5 h-3.5" />
+            <History className="w-3 h-3" />
+            <span>Activity ({history.length})</span>
           </button>
         </div>
       )}
@@ -119,11 +122,11 @@ export const ActivityStream: React.FC<ActivityStreamProps> = ({ entries, history
       <AnimatePresence>
         {historyOpen && (
           <motion.div
-            initial={{ opacity: 0, y: 8, scale: 0.98 }}
+            initial={{ opacity: 0, y: -6, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 6, scale: 0.98, transition: { duration: 0.2 } }}
+            exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.2 } }}
             transition={{ duration: 0.25, ease: 'easeOut' }}
-            className={`pointer-events-auto absolute bottom-0 right-0 z-40 w-[22rem] max-w-[92vw] rounded-2xl border shadow-xl overflow-hidden ${
+            className={`pointer-events-auto absolute top-full left-0 mt-2 z-40 w-[22rem] max-w-[92vw] rounded-2xl border shadow-xl overflow-hidden ${
               isLightMode ? 'bg-white/95 border-slate-200' : 'bg-[#070b16]/90 backdrop-blur-md border-white/[0.08]'
             }`}
           >

@@ -20,7 +20,7 @@ import { LiveScreenWatcher } from './vision/liveWatcher';
 import { ScreenUnderstandingService } from './vision/screenUnderstanding';
 import { AmbientScreenGlance } from './vision/ambientGlance';
 import { createLivePerceptionTools } from './vision/liveTools';
-import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
+import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
 import { createOfficeTools } from './office/officeTools';
 import { createCodeReviewTools } from './codeReview/codeReviewTools';
 import { LearningService } from './learning/learningService';
@@ -37,6 +37,9 @@ import { PowerShellKeyboardBackend } from './computer/powerShellKeyboard';
 import { createKeyboardTools } from './computer/keyboardTools';
 import { ComputerUseAgent } from './computerUse/computerUseAgent';
 import { createComputerUseTools } from './computerUse/computerUseTools';
+import { createComputerAchieveTool } from './computerAchieve/computerAchieveTool';
+import { createKrishaDriver } from './computerAchieve/krishaDriver';
+import { createKrishaVisionCall } from './computerAchieve/krishaVisionCall';
 import { AdaptiveObserver } from './observation/adaptiveObserver';
 import { BrowserAgent } from './browser/browserAgent';
 import { MultimodalService } from './multimodal/multimodalService';
@@ -484,6 +487,29 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     });
   const safetyDeps: SafetyToolsDeps = { gate: safetyGate, scoped: scopedPermissions, audit: safetyAudit, emergencyStop };
   registry.registerAll(createSafetyTools(safetyDeps));
+
+  // Goal-runner screen tasks (computer.achieve): ONE closed-loop tool that
+  // owns observation, action and independent verification until the goal is
+  // actually achieved. It is a thin adapter over the SAME capture, mouse and
+  // keyboard services above (observe() is local; one vision-waterfall call per
+  // step at most). The emergency stop aborts a running task immediately via
+  // an AbortSignal hook and is also polled between steps.
+  let achieveStopController = new AbortController();
+  emergencyStop.onActivate(() => {
+    achieveStopController.abort();
+  });
+  const achieveSignal = (): AbortSignal => {
+    if (achieveStopController.signal.aborted && !emergencyStop.isActive()) achieveStopController = new AbortController();
+    return achieveStopController.signal;
+  };
+  registry.registerAll(
+    createComputerAchieveTool({
+      driver: createKrishaDriver({ capture: captureSource, mouse: computerControl, keyboard: keyboardControl }),
+      visionCall: createKrishaVisionCall(),
+      getSignal: achieveSignal,
+      shouldStop: () => emergencyStop.isActive(),
+    })
+  );
   const safety = {
     gate: safetyGate,
     scoped: scopedPermissions,
@@ -845,12 +871,13 @@ export interface AgentRunResult {
  */
 const MOUSE_TOOL_NAMES = new Set([
   'computer.move_cursor', 'computer.click', 'computer.double_click', 'computer.right_click',
-  'computer.scroll', 'computer.drag', 'computer.use',
+  'computer.scroll', 'computer.drag', 'computer.use', 'computer.achieve',
 ]);
 const KEYBOARD_TOOL_NAMES = new Set([
   'computer.type', 'computer.press_key', 'computer.hotkey', 'computer.key_down', 'computer.key_up',
-  'computer.copy', 'computer.paste', 'computer.select_all', 'computer.use',
+  'computer.copy', 'computer.paste', 'computer.select_all', 'computer.use', 'computer.achieve',
 ]);
+const SCREEN_TOOL_NAMES = new Set(['computer.use', 'computer.achieve']);
 // Office tools write local files — they ride filesystem.write (default-deny
 // browser-side) exactly like the other fs mutations, granted session-scoped
 // when the user's request explicitly asks for spreadsheet/presentation work.
@@ -860,10 +887,21 @@ const FS_WRITE_TOOL_NAMES = new Set([
 const FS_READ_TOOL_NAMES = new Set(['spreadsheet.read']);
 
 async function ensureInteractivePermissions(system: AgentSystem, text: string): Promise<void> {
-  const needed = new Set<'mouse.control' | 'keyboard.control' | 'filesystem.write' | 'filesystem.read'>();
+  const needed = new Set<'screen.observation' | 'mouse.control' | 'keyboard.control' | 'filesystem.write' | 'filesystem.read'>();
+  // A screen TASK is one closed-loop goal: even when the request splits into
+  // clauses ("open Notepad" + "type hello"), the planner turns it into a single
+  // computer.achieve step that observes, clicks and types. Grant exactly the
+  // three interactive domains the explicit request needs (same doctrine as
+  // screen observation: the explicit request IS the operator grant).
+  if (isComputerAchieveRequest(text)) {
+    needed.add('screen.observation');
+    needed.add('mouse.control');
+    needed.add('keyboard.control');
+  }
   for (const clause of splitIntoClauses(text)) {
     const cls = classifyStep(clause);
     if (!cls) continue;
+    if (SCREEN_TOOL_NAMES.has(cls.toolName)) needed.add('screen.observation');
     if (MOUSE_TOOL_NAMES.has(cls.toolName)) needed.add('mouse.control');
     if (KEYBOARD_TOOL_NAMES.has(cls.toolName)) needed.add('keyboard.control');
     if (FS_WRITE_TOOL_NAMES.has(cls.toolName)) needed.add('filesystem.write');
@@ -878,7 +916,7 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
   // honest tool failure at execution time, never as a fake success here. The
   // mirrorable whitelist only covers the interactive-control domains: the
   // filesystem domains are already the server-side operator baseline.
-  const mirrorable = [...needed].filter((p) => p === 'mouse.control' || p === 'keyboard.control');
+  const mirrorable = [...needed].filter((p) => p === 'screen.observation' || p === 'mouse.control' || p === 'keyboard.control');
   if (mirrorable.length === 0) return;
   try {
     await fetch('/api/permissions/session', {
@@ -898,4 +936,4 @@ export async function runAgentTask(system: AgentSystem, text: string): Promise<A
   return { task, summary: task.summary || '' };
 }
 
-export { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent };
+export { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest };

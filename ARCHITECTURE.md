@@ -141,6 +141,7 @@ server.ts â”€â”¬â”€ /api/chat            â”€> Gemini waterfal
 - **Phase 5 (mouse control)** lives in `src/agent/computer/` â€” see Â§11.
 - **Phase 6 (keyboard control)** extends `src/agent/computer/` â€” see Â§12.
 - **Phase 7 (computer-use agent)** lives in `src/agent/computerUse/` â€” see Â§13.
+- **Verified screen tasks (`computer.achieve`)** live in `src/agent/computerAchieve/` â€” see Â§13.1.
 - **Phase 8 (browser agent)** lives in `src/agent/browser/` + `browserCdp.ts` â€” see Â§14.
 - **Phase 9 (filesystem/application agent)** lives in `src/agent/system/` + `systemAgentServer.ts` â€” see Â§15.
 - Phase 10+ (multi-step autonomy) will combine the orchestrator loops through
@@ -378,6 +379,51 @@ ComputerUseResult {status: completed|partial|failed|cancelled,
 - **LLM decider extension point**: `HeuristicActionDecider` can be replaced by
   a model-backed decider (next-action from screen summary) without touching
   the loop (Phase 8+/17).
+
+### 13.1 Verified goal runner (`computer.achieve`)
+
+A screen TASK ("open Calculator and do 1+1", "open Notepad and type hello") is
+planned as ONE `computer.achieve` step, before the single-action mouse /
+keyboard / app classifiers. The runner owns the loop, so one successful click
+or key press can never end the task or become the final answer.
+
+```
+planner: screen task -> single `computer.achieve` step (goal)
+        v
+ComputerGoalRunner (src/agent/computerAchieve/)
+   1. deterministic recipe fully covers the goal -> 0 model calls
+      (Calculator: launch, clear, type expression, Enter, READ display)
+   2. otherwise one vision-waterfall decision per step (existing route)
+   3. a recipe that fails falls back to (2), told what already happened
+   4. success ONLY through an independent check: recipe verifier, declared
+      on-screen criteria, or quoted on-screen text; stale results rejected
+        v
+KrishaDriver adapter over the SAME Phase 4/5/6 services
+   observe()  = local screenshot + fixed read-only UIA snapshot (no model)
+   perform()  = ComputerControlService / KeyboardControlService
+        v
+RunResult.message  -> Agent Core summary / chat / speech (result.message)
+```
+
+- **No duplicate stack**: the adapter reuses `BrowserCaptureSource`,
+  `ComputerControlService`, `KeyboardControlService` and the existing vision
+  waterfall. No new client, model, library or extra model call is introduced.
+- **Local observation**: `/api/computer/uia-snapshot` is a fixed internal
+  script (no request-supplied script/args, 300-element cap) behind the normal
+  E5 enforcement: `screen.observation`, stop-blocked, dedicated rate group.
+  It returns the foreground window, virtual-screen bounds and UI Automation
+  names/values; `observe()` performs no AI/API call while settling.
+- **Honest completion**: success requires at least one action plus a passing
+  independent check on a fresh observation. Recipe messages state exactly what
+  was verified (for example "Calculator shows 2"); failures say what was not
+  confirmed. `buildSummary` surfaces that message verbatim (SPF-screened).
+- **Emergency stop**: activation aborts the running task's AbortSignal and is
+  polled as `shouldStop` between steps; task cancellation is combined with the
+  emergency signal, so either stops the runner immediately.
+- **Permissions**: one `computer.achieve` step declares
+  `screen.observation + mouse.control + keyboard.control`; the explicit
+  request grants exactly those domains session-scoped and mirrors them to the
+  server, like the single-action computer tools.
 
 ## 14. Browser agent (Phase 8)
 

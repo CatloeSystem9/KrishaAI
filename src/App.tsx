@@ -61,7 +61,7 @@ import {
 } from './utils/fileSystemAccess';
 import { KrishaAvatar, VideoAnimationPose } from './components/KrishaAvatar';
 import { KrixAvatar, startKrixAudioAnalysis, stopKrixAudioAnalysis } from './components/KrixAvatar3D';
-import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, type AgentSystem } from './agent/bridge';
+import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, type AgentSystem } from './agent/bridge';
 import { looksLikeReminderRequest } from './agent/reminders/reminderParser';
 import {
   createReminder,
@@ -1703,7 +1703,7 @@ export default function App() {
     // Multi-step, screen-observation, mouse-control, keyboard-control,
     // filesystem/application, and deep-research requests run through the agent
     // loop. Other messages keep the original inline chat flow below.
-    if (agentSystemRef.current && (isMultiStepRequest(text) || isScreenIntent(text) || isMouseIntent(text) || isKeyboardIntent(text) || isSystemIntent(text) || isResearchIntent(text) || isSpreadsheetIntent(text) || isPresentationIntent(text))) {
+    if (agentSystemRef.current && (isMultiStepRequest(text) || isComputerAchieveRequest(text) || isScreenIntent(text) || isMouseIntent(text) || isKeyboardIntent(text) || isSystemIntent(text) || isResearchIntent(text) || isSpreadsheetIntent(text) || isPresentationIntent(text))) {
       await runAgentDelegated(text);
       return;
     }
@@ -3007,6 +3007,16 @@ export default function App() {
           </div>
         </div>
 
+        {/* Action Transparency: live activity stream in the empty space between header and avatar */}
+        <div className="absolute top-36 sm:top-40 left-4 sm:left-12 z-20 w-[calc(100%-2rem)] sm:w-[320px] md:w-[360px] max-w-[360px] pointer-events-none">
+          <ActivityStream
+            entries={activityEntries}
+            history={activityArchive}
+            onDismiss={(id) => activityFeedRef.current?.dismiss(id)}
+            isLightMode={isWhiteBackground}
+          />
+        </div>
+
         {/* White Mode Exit / Stop Pill when dancing or looking */}
         {isWhiteBackground && (
           <div className="absolute top-6 right-6 sm:top-10 sm:right-12 z-20 pointer-events-auto">
@@ -3254,14 +3264,6 @@ export default function App() {
             isLightMode={isWhiteBackground}
           />
           <DirectChatInput
-            aboveInput={
-              <ActivityStream
-                entries={activityEntries}
-                history={activityArchive}
-                onDismiss={(id) => activityFeedRef.current?.dismiss(id)}
-                isLightMode={isWhiteBackground}
-              />
-            }
             onSendMessage={handleSendMessage}
             onTypingChange={handleTypingReaction}
             onOpenPdfOrFile={() => {
