@@ -14,6 +14,7 @@ import { parseFileCommand } from '../utils/fileSystemAccess';
 import { isLocationIntent } from '../utils/locationService';
 import { isKnownKey, isKnownModifier } from './computer/keyboardTypes';
 import { looksLikeReminderRequest } from './reminders/reminderParser';
+import { matchScreenGoal } from './computerUseGoal/screenGoalDetection';
 
 export const REPORT_CLAUSE_RE =
   /\b(?:tell\s+me|report|summarize|let\s+me\s+know|what\s+(?:is|was)\s+the\s+result|the\s+result)\b/i;
@@ -296,6 +297,12 @@ export interface StepClassification {
 export function isMultiStepRequest(text: string): boolean {
   const clean = text.trim();
   if (clean.length < 8) return false;
+
+  // A COMPOUND SCREEN TASK ("open Calculator and do 1+1") is one clause to the
+  // splitter, but it is still a multi-step task: it must reach the Agent Core
+  // so the computer-use goal runner can drive it to a VERIFIED result instead
+  // of a single click/type that merely reports success.
+  if (matchScreenGoal(clean)) return true;
 
   const clauses = splitIntoClauses(clean);
   if (clauses.length < 2) return false;
@@ -1071,6 +1078,28 @@ export class HeuristicPlanner implements Planner {
         });
       }
     };
+
+    // A COMPOUND SCREEN TASK ("open Calculator and do 1+1") becomes ONE
+    // computer.achieve step. The goal runner owns the loop: it keeps going
+    // until an independent check confirms the goal, and a successful single
+    // click/type can therefore never end the task or produce the final
+    // "I did it" answer. Splitting it into per-clause click/type steps is
+    // exactly what made her stop after the first action.
+    const screenGoal = matchScreenGoal(goal.rawInput);
+    if (screenGoal) {
+      steps.push({
+        id: `step_${now}_1`,
+        description: `Achieve on screen: ${goal.description.slice(0, 80)}`,
+        toolName: 'computer.achieve',
+        capability: 'computer.achieve',
+        input: { goal: goal.rawInput },
+        status: 'pending',
+        attempts: 0,
+      });
+      pushReportStep('2');
+      pushOverflowNote('3');
+      return { goal, steps, createdAt: now, revision: 1 };
+    }
 
     if (computerActions.length >= 2 && nonComputer.length === 0) {
       steps.push({

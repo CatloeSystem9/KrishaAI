@@ -569,8 +569,26 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   "/api/app/launch": { permission: "application.launch", stopBlock: true, rate: { group: "app", limit: 20, windowMs: 60_000 } },
   "/api/app/close": { permission: "application.launch", stopBlock: true, rate: { group: "app", limit: 20, windowMs: 60_000 } },
   "/api/app/focus": { permission: "application.launch", stopBlock: true, rate: { group: "app", limit: 20, windowMs: 60_000 } },
-  "/api/computer/mouse": { permission: "mouse.control", stopBlock: true, rate: { group: "computer", limit: 10, windowMs: 60_000 } },
-  "/api/computer/keyboard": { permission: "keyboard.control", stopBlock: true, rate: { group: "computer", limit: 10, windowMs: 60_000 } },
+  // Mouse and keyboard CONTROL share one bucket: a goal-driven desktop task
+  // sends a bounded SEQUENCE of input events (the goal runner's own budget
+  // allows 40 actions, and opening an app alone is win + type + enter), so the
+  // old 10/minute ceiling turned every multi-step task into a rate-limit
+  // failure. 60/minute is still a hard, real bound and every other control
+  // (permission, emergency stop, audit, exec gate) is untouched.
+  "/api/computer/mouse": { permission: "mouse.control", stopBlock: true, rate: { group: "computer", limit: 60, windowMs: 60_000 } },
+  "/api/computer/keyboard": { permission: "keyboard.control", stopBlock: true, rate: { group: "computer", limit: 60, windowMs: 60_000 } },
+  // The computer-use goal runner reads the foreground window's UI Automation
+  // tree through a FIXED internal script (read-only) and asks the model for one
+  // decision per step (the same SPF image gate as /api/vision/analyze).
+  // Both are screen observation, so both ride the screen.observation domain
+  // and are blocked while the emergency stop is active.
+  // They get their OWN buckets: reading the screen is not control, and the
+  // runner polls the tree several times per second while the screen settles.
+  // The vision route additionally shares the project's bounded cloud-vision
+  // budget (see /api/computer/vision below), so it cannot add outbound model
+  // calls on top of it.
+  "/api/computer/uia-snapshot": { permission: "screen.observation", stopBlock: true, rate: { group: "screen-observe", limit: 120, windowMs: 60_000 } },
+  "/api/computer/vision": { permission: "screen.observation", stopBlock: true, rate: { group: "screen-vision", limit: 30, windowMs: 60_000 } },
   "/api/browser/navigate": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
   "/api/browser/click": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
   "/api/browser/type": { permission: "browser.interaction", stopBlock: true, rate: { group: "browser", limit: 30, windowMs: 60_000 } },
@@ -3688,6 +3706,139 @@ app.post("/api/computer/keyboard", async (req, res) => {
       errorKind: timedOut ? "timeout" : "backend_failed",
       error: timedOut ? "Keyboard action timed out" : message.slice(0, 300),
     });
+  }
+});
+
+// ---- Computer-use goal runner: UI Automation snapshot (fixed internal script) ----
+// The screen goal runner needs to READ the on-screen text locally so it can
+// verify a result without an AI call (Windows Calculator exposes its result as
+// the element "CalculatorResults" / "Display is 2").
+//
+// This route runs the FIXED internal script src/agent/computerUseGoal/uia-snapshot.ps1
+// through the SAME persistent PowerShell worker the mouse/keyboard routes use.
+// The script only READS (it never clicks, types or launches anything), takes no
+// parameters and no caller input, and the route is registered in
+// ENFORCED_ROUTES — so it carries the same permission check, emergency-stop
+// block, rate limit and audit as every other side-effecting route. The gate is
+// used, never weakened.
+const UIA_SNAPSHOT_SCRIPT_PATH = path.join(process.cwd(), "src", "agent", "computerUseGoal", "uia-snapshot.ps1");
+let uiaSnapshotScript: string | null = null;
+function loadUiaSnapshotScript(): string {
+  if (uiaSnapshotScript !== null) return uiaSnapshotScript;
+  // Read once; the BOM is stripped so the script runs unchanged through the
+  // line-based worker protocol.
+  uiaSnapshotScript = fs.readFileSync(UIA_SNAPSHOT_SCRIPT_PATH, "utf8").replace(/^\uFEFF/, "");
+  return uiaSnapshotScript;
+}
+
+app.post("/api/computer/uia-snapshot", async (_req, res) => {
+  try {
+    const stdout = await runMouseScript(loadUiaSnapshotScript(), MOUSE_PS_TIMEOUT_MS);
+    const line = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{"))
+      .pop();
+    if (!line) {
+      return res.json({ success: false, error: "the UI Automation snapshot produced no JSON" });
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return res.json({ success: false, error: "the UI Automation snapshot produced malformed JSON" });
+    }
+    res.json({
+      success: true,
+      title: typeof parsed.title === "string" ? parsed.title : "",
+      app: typeof parsed.app === "string" ? parsed.app : "",
+      elements: Array.isArray(parsed.elements) ? parsed.elements : [],
+      error: typeof parsed.error === "string" ? parsed.error : "",
+    });
+  } catch (err: any) {
+    res.json({ success: false, error: String(err?.message || err).slice(0, 300) });
+  }
+});
+
+// ---- Computer-use goal runner: ONE model call per step (vision decision) ----
+// The goal runner asks the model for exactly one decision per step. This route
+// is that call: it reuses the EXISTING model waterfall
+// (generateContentWithFallback — same client, same models, same failover) and
+// the EXISTING Screen Privacy Firewall image gate + pixel inspection, so no
+// screenshot leaves the device without the same checks /api/vision/analyze
+// applies. No new client, no new model, one call per step.
+app.post("/api/computer/vision", async (req, res) => {
+  const { prompt, image } = req.body || {};
+  if (typeof prompt !== "string" || !prompt.trim()) {
+    return res.json({ success: false, reason: "no_prompt" });
+  }
+  if (!image || typeof image !== "string") {
+    return res.json({ success: false, reason: "no_image" });
+  }
+  const base64 = image.includes(",") ? image.split(",")[1] : image;
+  if (!base64 || base64.length < 100) {
+    return res.json({ success: false, reason: "malformed_image" });
+  }
+
+  // The SAME bounded cloud-vision budget as /api/vision/analyze and the camera
+  // route: the goal runner's per-step decision is a cloud vision call like any
+  // other, so it rides that budget instead of adding calls on top of it. The
+  // client is told honestly that the budget is used up (no silent fallback).
+  const visionNow = Date.now();
+  visionRequestTimestamps = visionRequestTimestamps.filter((t) => visionNow - t < VISION_RATE_WINDOW_MS);
+  if (visionRequestTimestamps.length >= VISION_MAX_PER_WINDOW) {
+    return res.json({ success: false, reason: "rate_limited" });
+  }
+  visionRequestTimestamps.push(visionNow);
+
+  // SPF EP-1 — the same image-transfer gate and the same destination as
+  // /api/vision/analyze, so the policy is identical (never weakened).
+  const imageVerdict = spfFirewall.inspectImageTransfer(
+    { question: prompt.slice(0, 500) },
+    { destination: "gemini:vision-analyze", payloadKind: "image", transport: "prompt" }
+  );
+  spfAuditDurable("/api/computer/vision", "gemini:vision-analyze", imageVerdict);
+  if (imageVerdict.decision === "block") {
+    return res.json({ success: false, reason: `spf_blocked:${imageVerdict.reason}`, spfBlocked: true });
+  }
+
+  // SPF VISUAL — local OCR inspection of the ACTUAL pixels; a redaction is
+  // irreversible and the sanitized payload is what the model receives.
+  let visual: VisualInspectionResult;
+  try {
+    visual = await inspectImageForTransmission(base64);
+  } catch {
+    visual = {
+      decision: "block",
+      reason: "visual_inspection_crashed",
+      categories: [],
+      regionsRedacted: 0,
+      ocrLineCount: 0,
+      payloadIsSanitized: false,
+    };
+  }
+  if (visual.decision === "block") {
+    return res.json({ success: false, reason: `spf_blocked:${visual.reason}`, spfBlocked: true });
+  }
+  const base64ForModel = visual.decision === "redact" && visual.payload ? visual.payload : base64;
+
+  try {
+    const ai = getGenAI();
+    const { text, usedModel } = await generateContentWithFallback(ai, {
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64ForModel } }],
+        },
+      ],
+      temperature: 0.1,
+    });
+    if (!text || !text.trim()) {
+      return res.json({ success: false, reason: "the model returned no text" });
+    }
+    res.json({ success: true, text, model: usedModel });
+  } catch (err: any) {
+    res.json({ success: false, reason: String(err?.message || err).slice(0, 300) });
   }
 });
 
