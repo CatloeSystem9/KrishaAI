@@ -929,12 +929,13 @@ app.use("/assets/videos", express.static(path.join(process.cwd(), "assets/.aistu
 
 // Model Priority Waterfall for High Availability & Quota Resilience
 // Primary: gemini-3.8-flash (recommended default text model)
-// Fallback: gemini-3.7-flash, gemini-flash-latest, gemini-3.1-flash-lite
+// Fallback: gemini-3.7-flash, gemini-flash-latest, gemini-3.1-flash-lite, gemini-3.5-flash-lite
 const CANDIDATE_CHAT_MODELS = [
   "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-flash-latest",
   "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
 ];
 
 // Phase 17 — Model Routing + Performance: deterministic classification picks
@@ -1120,7 +1121,10 @@ async function generateContentWithFallback(
   }
 ): Promise<{ text: string; usedModel: string }> {
   let lastError: any = null;
-  const candidateModels = options.models && options.models.length > 0 ? options.models : CANDIDATE_CHAT_MODELS;
+  const candidateModels =
+    options.models && options.models.length > 0
+      ? [...new Set([...options.models, ...CANDIDATE_CHAT_MODELS])]
+      : CANDIDATE_CHAT_MODELS;
   const primaryModel = candidateModels[0];
 
   for (const model of candidateModels) {
@@ -2052,6 +2056,8 @@ app.post("/api/chat", async (req, res) => {
 
     const serverWebAction = extractServerWebAction(lastUserMsg);
 
+    updateChibiState("speaking", cleanText, expression, "chat");
+
     return res.json({
       reply: cleanText,
       expression,
@@ -2250,6 +2256,8 @@ app.post("/api/proactive/generate", async (req, res) => {
       return res.json({ silent: true, route: { used: proactiveResult.usedModel } });
     }
 
+    updateChibiState("speaking", proactiveText, parsedProactive.expression, "proactive");
+
     return res.json({
       silent: false,
       reply: proactiveText,
@@ -2272,6 +2280,55 @@ app.post("/api/proactive/generate", async (req, res) => {
     console.warn("[proactive] generation failed — staying silent:", error?.message || error);
     return res.json({ silent: true, reason: "generation_failed" });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Chibi Desktop Companion State Bridge (RedMagic Mora-style overlay sync)
+// ---------------------------------------------------------------------------
+type ChibiStatus = "idle" | "thinking" | "speaking" | "happy";
+let chibiState: {
+  seq: number;
+  status: ChibiStatus;
+  text: string;
+  expression: string;
+  updatedAt: number;
+  source: string;
+} = {
+  seq: 0,
+  status: "idle",
+  text: "",
+  expression: "gentle_smile",
+  updatedAt: Date.now(),
+  source: "init",
+};
+
+function updateChibiState(
+  status: ChibiStatus,
+  text = "",
+  expression = "gentle_smile",
+  source = "server"
+): void {
+  chibiState = {
+    seq: chibiState.seq + 1,
+    status,
+    text: String(text ?? "").trim().slice(0, 360),
+    expression: String(expression || "gentle_smile"),
+    updatedAt: Date.now(),
+    source,
+  };
+}
+
+app.get("/api/chibi/state", (_req, res) => {
+  res.json({ success: true, ...chibiState });
+});
+
+app.post("/api/chibi/state", (req, res) => {
+  const allowed: ChibiStatus[] = ["idle", "thinking", "speaking", "happy"];
+  const status = allowed.includes(req.body?.status) ? (req.body.status as ChibiStatus) : "idle";
+  const text = typeof req.body?.text === "string" ? req.body.text : "";
+  const expression = typeof req.body?.expression === "string" ? req.body.expression : "gentle_smile";
+  updateChibiState(status, text, expression, "client");
+  res.json({ success: true, ...chibiState });
 });
 
 // SPF EP-9 — web-search queries become external URL parameters sent to

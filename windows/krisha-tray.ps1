@@ -737,6 +737,14 @@ $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem 'Open Krisha'
 $miOpen.add_Click({ Invoke-Summon })
 $menu.Items.Add($miOpen) | Out-Null
 
+$miChibi = New-Object System.Windows.Forms.ToolStripMenuItem 'Launch Chibi Companion'
+$miChibi.add_Click({
+    Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\krisha-chibi.ps1`"" `
+        -WindowStyle Hidden | Out-Null
+})
+$menu.Items.Add($miChibi) | Out-Null
+
 $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
 $miStop = New-Object System.Windows.Forms.ToolStripMenuItem 'Safety stop (Ctrl+Alt+X)'

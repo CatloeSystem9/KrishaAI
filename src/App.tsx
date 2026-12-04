@@ -3007,8 +3007,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Action Transparency: live activity stream in the empty space between header and avatar */}
-        <div className="absolute top-36 sm:top-40 left-4 sm:left-12 z-20 w-[calc(100%-2rem)] sm:w-[320px] md:w-[360px] max-w-[360px] pointer-events-none">
+        {/* Action Transparency: live activity stream in the blank space between KRISHA header and 3D avatar */}
+        <div className="absolute top-36 sm:top-10 left-4 sm:left-[250px] md:left-[270px] z-20 w-[calc(100%-2rem)] sm:w-[240px] md:w-[270px] lg:w-[300px] pointer-events-none">
           <ActivityStream
             entries={activityEntries}
             history={activityArchive}

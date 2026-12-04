@@ -87,28 +87,44 @@ function cleanSheetName(name: string, index: number): string {
   return n;
 }
 
+/** Default user-facing output folder for files Krisha creates (presentations, spreadsheets). */
+export const KRISHA_OUTPUT_DIR =
+  process.env.KRISHA_OUTPUT_DIR?.trim() ||
+  path.join(os.homedir(), 'OneDrive', 'Documents', 'Desktop', "Krisha's folder");
+
 /**
  * Resolve + validate the target file path (allowed roots, correct extension).
  * Office artifacts are user-facing documents: a BARE name ("budget.xlsx")
- * lands in the user's Documents folder (created on demand) — unlike the fs
- * tool convention where relative paths go to the temp dir. Absolute paths are
+ * lands in KRISHA_OUTPUT_DIR (created on demand) — unlike the fs tool
+ * convention where relative paths go to the temp dir. Absolute paths are
  * honored as given (still allowlist-checked).
  */
 function resolveOfficePath(rawPath: string, kind: 'xlsx' | 'pptx', operation: 'read' | 'write'): string {
   const trimmed = String(rawPath ?? '').trim();
   const isAbsolute = /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\');
+  const ext = kind === 'xlsx' ? '.xlsx' : '.pptx';
   let candidate = trimmed;
   if (!isAbsolute) {
-    const documents = path.join(os.homedir(), 'Documents');
     try {
-      fs.mkdirSync(documents, { recursive: true });
+      fs.mkdirSync(KRISHA_OUTPUT_DIR, { recursive: true });
     } catch {
       /* resolveSafePath will refuse if the root is not allowed */
     }
-    candidate = path.join(documents, trimmed);
+    const primary = path.join(KRISHA_OUTPUT_DIR, trimmed);
+    const primaryWithExt = primary.toLowerCase().endsWith(ext) ? primary : primary + ext;
+    if (operation === 'read' && !fs.existsSync(primaryWithExt)) {
+      const legacyDocs = path.join(os.homedir(), 'Documents', trimmed);
+      const legacyWithExt = legacyDocs.toLowerCase().endsWith(ext) ? legacyDocs : legacyDocs + ext;
+      if (fs.existsSync(legacyWithExt)) {
+        candidate = legacyDocs;
+      } else {
+        candidate = primary;
+      }
+    } else {
+      candidate = primary;
+    }
   }
   let full = resolveSafePath(candidate, operation);
-  const ext = kind === 'xlsx' ? '.xlsx' : '.pptx';
   if (!full.toLowerCase().endsWith(ext)) full += ext;
   return full;
 }

@@ -128,5 +128,6 @@ export function createDefaultModelRegistry(now: () => number = Date.now): ModelR
   seed('gemini-3.7-flash', 'balanced', 0.72, 0.45, 0.9);
   seed('gemini-flash-latest', 'balanced', 0.8, 0.4, 0.92);
   seed('gemini-3.1-flash-lite', 'light', 0.95, 0.12, 0.85);
+  seed('gemini-3.5-flash-lite', 'light', 0.94, 0.12, 0.88);
   return registry;
 }

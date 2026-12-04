@@ -682,7 +682,7 @@ export function classifyPresentationIntent(clause: string): StepClassification |
   if (!clean) return null;
 
   let m: RegExpMatchArray | null;
-  const createMatch = clean.match(/^(?:create|make|build|new|generate)\s+(?:an?\s+|the\s+)?(?:presentation|pptx|powerpoint(?:\s+presentation)?|slide\s+deck|deck)(?:\s+file)?\s*(.*)$/i);
+  const createMatch = clean.match(/^(?:create|make|build|new|generate)\s+(?:an?\s+|the\s+)?(?:presentation|pptx|ppt|powerpoint(?:\s+presentation)?|slide\s+deck|deck)(?:\s+file)?\s*(.*)$/i);
   if (!createMatch) return null;
   const rest = (createMatch[1] ?? '').trim();
 
