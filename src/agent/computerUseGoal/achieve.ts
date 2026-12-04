@@ -76,6 +76,21 @@ const addStats = (a: RunStats, b: RunStats): RunStats => ({
 
 const emptyStats = (): RunStats => ({ steps: 0, actions: 0, modelCalls: 0, observations: 0, doneClaims: 0, ms: 0 });
 
+/**
+ * The general loop spends ONE MODEL CALL per step, and a model call is orders
+ * of magnitude slower than a local screen read (on a slow link one call can
+ * take a minute or more). The fast local budget (the runner default) would
+ * cut the run off mid-decision, so the vision path gets a budget that fits
+ * the calls it actually makes — still bounded: at most 6 steps, at most 12
+ * minutes, and the project's own cloud-vision budget caps the calls per
+ * minute on top of that.
+ */
+const VISION_LIMITS: Partial<Limits> = {
+  maxSteps: 8,
+  maxActions: 24,
+  maxMs: 15 * 60_000,
+};
+
 export async function achieveGoal(goalInput: string, deps: AchieveDeps): Promise<AchieveResult> {
   const goal = typeof goalInput === 'string' ? goalInput.trim() : '';
   if (!goal) {
@@ -139,7 +154,7 @@ export async function achieveGoal(goalInput: string, deps: AchieveDeps): Promise
     ...shared,
     goal,
     decider: createVisionDecider(deps.visionCall),
-    limits: deps.limits,
+    limits: { ...VISION_LIMITS, ...deps.limits },
     initialNotes,
   });
 

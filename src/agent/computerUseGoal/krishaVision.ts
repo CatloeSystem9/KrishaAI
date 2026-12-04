@@ -26,7 +26,13 @@ export function setVisionServerBaseUrl(url: string): void {
   SERVER_BASE_URL = url.replace(/\/$/, '');
 }
 
-const REQUEST_TIMEOUT_MS = 60_000;
+/**
+ * One model call can be slow: the server walks a model waterfall and the link
+ * decides how long that takes (a minute or more on a slow connection). The
+ * client must outlast ONE step, otherwise a perfectly good decision is thrown
+ * away as a timeout. The runner's own budget bounds the whole run.
+ */
+const REQUEST_TIMEOUT_MS = 150_000;
 
 /** Strip the data-URL prefix — the server expects raw base64. */
 function toBase64(image: unknown): string | null {

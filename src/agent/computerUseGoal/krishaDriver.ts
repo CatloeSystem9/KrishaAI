@@ -49,6 +49,9 @@ export interface KrishaDriverDeps {
  */
 const FRAME_TTL_MS = 250;
 
+/** A plain wait (the launch needs a moment for the shell to react). */
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const { mouse, keyboard, capture, screenBounds } = deps;
   const readUia = deps.uia ?? (() => readUiaSnapshot());
@@ -102,6 +105,52 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
     }
   };
 
+  /**
+   * Open an app through the Start-menu search — VERIFIED before typing.
+   *
+   * The app name has to land in the SEARCH BOX. A blind "win + type + enter"
+   * types into whatever window happens to hold the focus (another app, a chat
+   * box): that is both unsafe and unreliable. So the search box has to be
+   * positively identified first — the foreground window is the SearchHost
+   * ("Search", element "Search box"). A window that cannot be read is NOT
+   * taken for the search box: nothing is typed until the search box is really
+   * there.
+   */
+  const launchApp = async (app: string): Promise<void> => {
+    const name = app.trim();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await keyboard.pressKey('win', { verify: false });
+      await sleep(700);
+      const snapshot = await readForeground();
+      if (snapshot === null) {
+        throw new Error('the screen could not be read, so the app name was not typed anywhere');
+      }
+      const title = snapshot.title ?? '';
+      const searchBox = snapshot.elements.some(
+        (e) => e.id === 'SearchTextBox' || /^search\s?box$/i.test(e.name ?? '')
+      );
+      if (searchBox || /search/i.test(title)) break; // the search box is really there
+      if (attempt === 3) {
+        throw new Error(
+          `the Start-menu search did not open (the focused window is "${title || 'not readable'}"), so the app name was not typed anywhere`
+        );
+      }
+      await sleep(400);
+    }
+    await keyboard.type(name, { verify: false });
+    await sleep(1000);
+    await keyboard.pressKey('enter', { verify: false });
+    // The search UI can stay on top for a moment after Enter. If it does, it
+    // is still the focused window, and the next keystrokes would go into the
+    // search box instead of the app that was just opened.
+    await sleep(1200);
+    const after = await readForeground();
+    if (after && /search/i.test(after.title)) {
+      await keyboard.pressKey('escape', { verify: false });
+      await sleep(400);
+    }
+  };
+
   return {
     capabilities: {
       // observe() fills activeWindow (the real foreground window title).
@@ -110,8 +159,11 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
       visibleText: true,
       // readElementText() is implemented — this is the reliable Calculator check.
       readElement: true,
-      // The runner opens apps through the Start-menu search (Win + name + Enter).
-      launch: false,
+      // The runner opens apps through the Start-menu search, and this driver
+      // implements that launch NATIVELY (capabilities.launch = true) because
+      // it has to VERIFY that the search box really has the focus before a
+      // single character is typed (see launchApp below).
+      launch: true,
       // No focus implementation: the runner refuses to type into the wrong
       // window instead of guessing which window to raise.
       focus: false,
@@ -174,6 +226,10 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         }
         case 'wait': {
           await new Promise((resolve) => setTimeout(resolve, action.ms));
+          return;
+        }
+        case 'launch': {
+          await launchApp(action.app);
           return;
         }
         default:

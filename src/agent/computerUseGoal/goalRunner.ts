@@ -294,6 +294,12 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
     await driver.perform(action);
   };
 
+  /**
+   * The Start-menu search surface: UI Automation calls it "Search", people
+   * (and the model's own words) call it "Start". They name the same box.
+   */
+  const isSearchSurface = (title: string): boolean => /^(search|start|windows search)$/i.test(title.trim());
+
   const windowGuard = (action: Action, o: Observation, into?: string): string | null => {
     if (action.type !== 'type' && action.type !== 'key') return null; // clicks go where the coordinates are
     const title = o.activeWindow?.title;
@@ -302,7 +308,12 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       return `Keyboard input would go to "${title}", but only ${opts.allowedWindows.map((w) => `"${w}"`).join(' / ')} is allowed.`;
     }
     if (into && !includesCI(title, into)) {
-      return `Keyboard input would go to "${title}", not "${into}".`;
+      // A NAME mismatch is not a TARGET mismatch: the search box is the only
+      // window titled "Search", so refusing it would block exactly the window
+      // the model asked for (it says "Start", the system says "Search").
+      if (!isSearchSurface(title)) {
+        return `Keyboard input would go to "${title}", not "${into}".`;
+      }
     }
     return null;
   };
