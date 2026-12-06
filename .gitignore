@@ -7,3 +7,5 @@ coverage/
 *.log
 .env*
 !.env.example
+# Runtime audit logs
+C:/ProgramData/Krisha/sandbox/audit/
