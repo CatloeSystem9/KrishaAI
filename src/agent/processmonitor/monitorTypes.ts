@@ -65,6 +65,8 @@ export interface MonitorStatus {
   eventsReceived: number;
   eventsDropped: number;
   queueSize: number;
+  /** Current queue pressure: 'normal' | 'pressured' | 'overflowing'. */
+  queuePressure: 'normal' | 'pressured' | 'overflowing';
   inventorySize: number;
   preexistingCount: number;
   unobservedTerminations: number;

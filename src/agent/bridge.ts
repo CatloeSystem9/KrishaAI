@@ -5,13 +5,14 @@
  * action cards); the bridge applies declarative UiEffects emitted by tool
  * results onto those existing mechanisms. No UI components are modified.
  */
-import type { AgentTask, UiEffect } from './types';
+import type { AgentTask, ToolPermission, ToolRiskLevel, UiEffect } from './types';
 import type { AgentEvent } from './events';
 import { AgentEventBus } from './events';
 import { ToolRegistry } from './toolRegistry';
 import { TaskStore, localStorageAdapter } from './taskState';
 import { AgentCore } from './agentCore';
-import { PermissionManager } from './permissions';
+import { PermissionManager, RISK_ORDER } from './permissions';
+import { PermissionConfirmationManager, PERMISSION_RISK } from './permissionConfirmation';
 import { createBrowserTools } from './browserTools';
 import { createScreenTools } from './vision/screenTools';
 import { ScreenObserver } from './vision/screenObserver';
@@ -95,6 +96,8 @@ export interface AgentSystem {
   registry: ToolRegistry;
   /** Permission registry shared by the core and tools (Phase 3). Optional so lightweight test harnesses can omit it. */
   permissions?: PermissionManager;
+  /** Interactive permission-confirmation manager (Phase 18 UI). Gates sensitive actions on an operator decision. */
+  permissionConfirmation?: PermissionConfirmationManager;
   /** Screen observation service (Phase 4). */
   screenObserver?: ScreenObserver;
   /** Live Screen Perception — adaptive watcher + local SPF-screened understanding. */
@@ -146,6 +149,8 @@ export interface AgentSystem {
     emergencyStop: EmergencyStop;
     /** Emergency stop: cancel tasks, revoke temporary grants, block side effects. */
     emergencyStopNow: (reason: string) => void;
+    /** Emergency stop: clear the local stop so permission-checked work can continue. Server-side stop (E5 M1) still requires the operator recovery CLI. */
+    emergencyStopDeactivate: (reason: string) => void;
   };
   /** Long-run autonomy (Phase 19) — persistent bounded task sessions. */
   longRun?: LongRunManager;
@@ -498,6 +503,23 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   emergencyStop.onActivate(() => {
     achieveStopController.abort();
   });
+  emergencyStop.onDeactivate(() => {
+    // Best-effort: surface whether the server-side stop is still active, so
+    // the operator knows local deactivation alone does not lift server blocks.
+    void fetch('/api/safety/stop')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => {
+        const snapshot = body?.result;
+        if (snapshot && snapshot.kind !== 'INACTIVE') {
+          console.warn(
+            `[E5] local emergency stop cleared, but server-side stop is still active (gen ${snapshot.generation}) — side-effecting server routes remain blocked until operator recovery.`,
+          );
+        }
+      })
+      .catch(() => {
+        /* server unreachable — local deactivation still stands */
+      });
+  });
   const achieveSignal = (): AbortSignal => {
     if (achieveStopController.signal.aborted && !emergencyStop.isActive()) achieveStopController = new AbortController();
     return achieveStopController.signal;
@@ -519,10 +541,25 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
       const result = emergencyStop.activate(reason);
       return result;
     },
+    emergencyStopDeactivate: (reason: string) => {
+      emergencyStop.deactivate();
+    },
     // E5 M1c: `resume` REMOVED — the renderer and the model hold no
-    // deactivation authority. Recovery: operator CLI (krisha-recovery) with
-    // the recovery credential, enforced server-side.
+    // deactivation authority for the SERVER-side stop. Recovery runs
+    // exclusively through the operator recovery CLI with the recovery
+    // credential. The app CAN clear the LOCAL stop via emergencyStopDeactivate,
+    // but side-effecting server routes remain blocked while the server stop
+    // is active.
   };
+
+  // Interactive permission-confirmation manager (Phase 18 UI). Gates sensitive
+  // actions on an explicit operator decision before the permissions are
+  // granted. Created once per session; exposed on the system so the host UI
+  // can render the PermissionConfirmationCard and drive the confirmation flow.
+  const permissionConfirmation = new PermissionConfirmationManager({
+    permissions,
+    scoped: scopedPermissions,
+  });
 
   // Long-run autonomy (Phase 19): persistent bounded task sessions over the
   // existing core. Fully event-driven (checkpoints at step boundaries — never
@@ -773,6 +810,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     bus,
     registry,
     permissions,
+    permissionConfirmation,
     screenObserver,
     liveWatcher,
     screenUnderstanding,
@@ -909,23 +947,64 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
   }
   if (needed.size === 0) return;
   const permissions = system.permissions;
-  if (permissions) {
-    for (const p of needed) permissions.grant(p);
+  const confirmationManager = system.permissionConfirmation;
+
+  const grantedNow: string[] = [];
+  const toConfirm: ToolPermission[] = [];
+
+  for (const p of needed) {
+    if (permissions.isGranted(p)) continue; // already approved this session
+    const risk = PERMISSION_RISK[p] ?? 'medium';
+    if (permissions.requiresConfirmation(risk)) {
+      toConfirm.push(p);
+    } else {
+      permissions.grant(p);
+      grantedNow.push(p);
+    }
   }
-  // Mirror server-side; best-effort — an unreachable server surfaces as an
-  // honest tool failure at execution time, never as a fake success here. The
-  // mirrorable whitelist only covers the interactive-control domains: the
-  // filesystem domains are already the server-side operator baseline.
-  const mirrorable = [...needed].filter((p) => p === 'screen.observation' || p === 'mouse.control' || p === 'keyboard.control');
-  if (mirrorable.length === 0) return;
-  try {
-    await fetch('/api/permissions/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ grant: mirrorable }),
+
+  // Sensitive (high/critical-risk) domains need an explicit operator decision
+  // before they are granted. Nothing proceeds without approval; a rejection
+  // withholds the permission and the corresponding tool fails honestly at
+  // execution time instead of running silently.
+  let confirmed = false;
+  if (toConfirm.length > 0 && confirmationManager) {
+    const maxRisk = toConfirm.reduce(
+      (best, p) => {
+        const r = PERMISSION_RISK[p] ?? 'medium';
+        return (RISK_ORDER[r] ?? 0) > (RISK_ORDER[best] ?? 0) ? r : best;
+      },
+      toConfirm[0]
+    );
+    confirmed = await confirmationManager.requestConfirmation({
+      tool: 'agent task',
+      permissions: toConfirm,
+      risk: maxRisk as ToolRiskLevel,
+      reason: `This action needs the ${toConfirm.join(', ')} permission(s) to run.`,
     });
-  } catch {
-    /* server unreachable — enforcement will fail honestly downstream */
+    if (confirmed) {
+      for (const p of toConfirm) {
+        permissions.grant(p);
+        grantedNow.push(p);
+      }
+    }
+  }
+
+  // Mirror only the domains we actually granted, server-side, best-effort —
+  // an unreachable server surfaces as an honest tool failure downstream, never
+  // as a fake success. The mirrorable whitelist only covers the
+  // interactive-control domains; filesystem domains are the server baseline.
+  const mirrorable = grantedNow.filter((p) => p === 'screen.observation' || p === 'mouse.control' || p === 'keyboard.control');
+  if (mirrorable.length > 0) {
+    try {
+      await fetch('/api/permissions/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ grant: mirrorable }),
+      });
+    } catch {
+      /* server unreachable — enforcement will fail honestly downstream */
+    }
   }
 }
 

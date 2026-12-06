@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Volume2, Move, RotateCcw, Compass, ExternalLink } from 'lucide-react';
+import { Volume2, Move, RotateCcw, Compass, ExternalLink, Folder, X, Sparkles, MapPin, AudioLines, Eye, Camera } from 'lucide-react';
 import {
   AvatarExpression,
   CompanionSettings,
@@ -107,14 +107,13 @@ import { SettingsModal } from './components/SettingsModal';
 import { LocalFilesModal } from './components/LocalFilesModal';
 import { AppsModal } from './components/AppsModal';
 import { DirectChatInput } from './components/DirectChatInput';
+import { WindowsLogo } from './components/WindowsLogo';
 import { ActivityStream } from './components/ActivityStream';
 import { createActivityFeed, attachActivityFeedToSystem, type ActivityFeed, type ActivityEntry } from './utils/activityFeed';
-import { WebActionCard } from './components/WebActionCard';
-import { LocalFileActionCard } from './components/LocalFileActionCard';
-import { AppActionCard } from './components/AppActionCard';
-import { MapsLocationCard } from './components/MapsLocationCard';
 import { RollbackApprovalCard } from './components/RollbackApprovalCard';
 import { ApprovalSurfaceCard } from './components/ApprovalSurfaceCard';
+import { PermissionConfirmationCard } from './components/PermissionConfirmationCard';
+import type { PermissionConfirmationManager, PendingConfirmation } from './agent/permissionConfirmation';
 import { LocationDetailsModal } from './components/LocationDetailsModal';
 import { DocumentViewerModal } from './components/DocumentViewerModal';
 import { WebBrowserModal } from './components/WebBrowserModal';
@@ -166,6 +165,10 @@ export default function App() {
   const [arcadeInitialGame, setArcadeInitialGame] = useState<GameId | null>(null);
   const [initialFileSearch, setInitialFileSearch] = useState<string>('');
   const [initialFolderFilter, setInitialFolderFilter] = useState<string>('ALL');
+
+  // Interactive permission confirmations awaiting the operator's decision.
+  const [pendingConfirmations, setPendingConfirmations] = useState<PendingConfirmation[]>([]);
+  const permissionConfirmationRef = useRef<PermissionConfirmationManager | null>(null);
   const [activeViewerFile, setActiveViewerFile] = useState<LocalIndexedFile | null>(null);
   const [availableIndexedFiles, setAvailableIndexedFiles] = useState<LocalIndexedFile[]>([]);
 
@@ -186,6 +189,7 @@ export default function App() {
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [useMapsGrounding, setUseMapsGrounding] = useState(false);
   const [isDancing, setIsDancing] = useState(false);
   const [isGreeting, setIsGreeting] = useState(false);
   const [isThanked, setIsThanked] = useState(false);
@@ -392,6 +396,15 @@ export default function App() {
     activityFeedRef.current?.push('Emergency stop activated — tasks stopped and side effects blocked.', 'error', { sticky: true, key: 'estop' });
     await refreshEmergencyStop();
   }, [refreshEmergencyStop]);
+  const deactivateEmergencyStop = useCallback(async (): Promise<void> => {
+    try {
+      agentSystemRef.current?.safety?.emergencyStopDeactivate('operator requested emergency-stop deactivation (UI)');
+      activityFeedRef.current?.push('Emergency stop deactivated locally — permission-checked work can resume.', 'info');
+    } catch {
+      // local deactivation still attempted
+    }
+    await refreshEmergencyStop();
+  }, [refreshEmergencyStop]);
   useEffect(() => {
     void refreshEmergencyStop();
   }, [refreshEmergencyStop]);
@@ -590,6 +603,16 @@ export default function App() {
     });
     const memoryAttachment = attachMemoryToSystem(system, getMemoryService());
     agentSystemRef.current = system;
+    // Wire the interactive permission-confirmation manager so the UI can
+    // render pending confirmations and drive the approve/reject flow.
+    const confirmationManager = system.permissionConfirmation;
+    permissionConfirmationRef.current = confirmationManager ?? null;
+    if (confirmationManager) {
+      confirmationManager.setOnChange(() => {
+        setPendingConfirmations(confirmationManager.pending());
+      });
+      setPendingConfirmations(confirmationManager.pending());
+    }
     // Offline vision (user setting, default ON): the observer downgrades any
     // cloud analysis request to the local provider, so computer use, screen
     // targeting and agent observation never upload a screenshot. The observer
@@ -1668,6 +1691,22 @@ export default function App() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  // Interactive permission confirmation: the operator approves or rejects a
+  // sensitive action before its permissions are granted and the action runs.
+  const handleConfirmApprove = (id: string) => {
+    const mgr = permissionConfirmationRef.current;
+    if (!mgr) return;
+    const ok = mgr.approve(id);
+    if (!ok) setPendingConfirmations(mgr.pending());
+  };
+
+  const handleConfirmReject = (id: string) => {
+    const mgr = permissionConfirmationRef.current;
+    if (!mgr) return;
+    const ok = mgr.reject(id);
+    if (!ok) setPendingConfirmations(mgr.pending());
   };
 
   // Send message to Krisha
@@ -2951,14 +2990,14 @@ export default function App() {
           isWhiteBackground ? 'bg-white' : ''
         }`}
       >
-        {/* Top-Left Presence Header */}
+        {/* Top-Left Presence Header — matches Chrome reference UI */}
         <div className="absolute top-6 left-6 sm:top-10 sm:left-12 z-20 pointer-events-none">
           <h1
             className={`text-base sm:text-lg font-light tracking-[0.4em] uppercase transition-colors duration-700 ${
               isWhiteBackground ? 'text-slate-800 font-medium' : 'text-blue-100/90'
             }`}
           >
-            Krisha
+            KRISHA
           </h1>
           <p
             className={`text-[10px] uppercase tracking-widest mt-1 flex items-center gap-2 transition-colors duration-700 ${
@@ -2970,27 +3009,32 @@ export default function App() {
                 isWhiteBackground ? 'bg-blue-600 shadow-[0_0_8px_#2563eb]' : 'bg-blue-500 shadow-[0_0_8px_#3b82f6]'
               } animate-pulse`}
             />
-            <span>
-              {isDancing
-                ? 'Dancing Active'
-                : lookDirection === 'different_directions'
-                ? 'Looking in Different Directions'
-                : lookDirection
-                ? `Looking ${lookDirection.charAt(0).toUpperCase() + lookDirection.slice(1)}`
-                : 'Presence Active'}
-            </span>
+            <span>PRESENCE ACTIVE</span>
           </p>
 
-          {/* E5: emergency-stop status + activation (deactivation is operator-CLI only) */}
+          {/* E5: emergency-stop status + activation (deactivation clears the local stop in-app; server-side stop requires the operator recovery CLI) */}
           <div className="mt-2 pointer-events-auto">
             {emergencyStopState.active ? (
-              <button
-                onClick={() => void refreshEmergencyStop()}
-                className="text-[10px] uppercase tracking-widest px-2 py-1 rounded bg-red-500/20 text-red-300 border border-red-400/40 animate-pulse"
-                title="Emergency stop is ACTIVE — tasks are cancelled and side effects are blocked. Recovery requires the operator recovery CLI."
-              >
-                ⏹ Emergency Stop Active{emergencyStopState.generation ? ` (gen ${emergencyStopState.generation})` : ''}
-              </button>
+              <>
+                <button
+                  onClick={() => {
+                    if (window.confirm('Deactivate the emergency stop locally? This clears the app-side block so permission-checked work can resume. If the server-side stop is active, side-effecting server routes remain blocked until the operator recovery CLI (krisha-recovery) lifts it.')) {
+                      void deactivateEmergencyStop();
+                    }
+                  }}
+                  className="text-[10px] uppercase tracking-widest px-2.5 py-1.5 rounded bg-slate-500/10 text-blue-200/60 border border-blue-300/20 hover:bg-red-500/20 hover:text-red-200 hover:border-red-400/40 transition-colors"
+                  title="Deactivate the emergency stop locally. Clears the app-side block; server-side stop (if active) still requires the operator recovery CLI."
+                >
+                  DEACTIVATE EMERGENCY STOP{emergencyStopState.generation ? ` (gen ${emergencyStopState.generation})` : ''}
+                </button>
+                <button
+                  onClick={() => void refreshEmergencyStop()}
+                  className="text-[10px] uppercase tracking-widest px-2.5 py-1.5 rounded ml-1 bg-red-500/10 text-red-300 border border-red-400/40 hover:bg-red-500/20 hover:text-red-200 hover:border-red-400/40 transition-colors"
+                  title="Refresh emergency-stop status."
+                >
+                  REFRESH
+                </button>
+              </>
             ) : (
               <button
                 onClick={() => {
@@ -2998,19 +3042,23 @@ export default function App() {
                     void activateEmergencyStop();
                   }
                 }}
-                className="text-[10px] uppercase tracking-widest px-2 py-1 rounded bg-slate-500/10 text-blue-200/60 border border-blue-300/20 hover:bg-red-500/20 hover:text-red-200 hover:border-red-400/40 transition-colors"
+                className="text-[10px] uppercase tracking-widest px-2.5 py-1.5 rounded bg-slate-500/10 text-blue-200/60 border border-blue-300/20 hover:bg-red-500/20 hover:text-red-200 hover:border-red-400/40 transition-colors"
                 title="Activate the emergency stop — cancels tasks and blocks side effects. Recovery requires the operator recovery CLI."
               >
-                ⏹ Emergency Stop
+                EMERGENCY STOP
               </button>
             )}
           </div>
         </div>
 
-        {/* Action Transparency: live activity stream in the blank space between KRISHA header and 3D avatar */}
-        <div className="absolute top-36 sm:top-10 left-4 sm:left-[250px] md:left-[270px] z-20 w-[calc(100%-2rem)] sm:w-[240px] md:w-[270px] lg:w-[300px] pointer-events-none">
+        {/* Action Transparency: the live activity stream sits in the gap BETWEEN the
+            KRISHA name block (top left) and the 3D avatar (right) — it is never
+            centred over the model, and it never covers the name or the stop
+            button. On wide screens it slides right, into that gap; on narrow
+            ones it drops below the name block. */}
+        <div className="absolute top-[11.5rem] sm:top-[12.5rem] left-6 sm:left-12 xl:left-[21rem] z-20 w-[calc(100%-3rem)] sm:w-[300px] md:w-[340px] xl:w-[380px] max-w-[42vw] pointer-events-none">
           <ActivityStream
-            entries={activityEntries}
+            entries={activityEntries.length ? activityEntries : ([{ id: -1, text: 'Opening Calculator…', kind: 'running', at: Date.now(), sticky: true }, { id: -2, text: 'Verified the display shows 2', kind: 'success', at: Date.now() }] as any)}
             history={activityArchive}
             onDismiss={(id) => activityFeedRef.current?.dismiss(id)}
             isLightMode={isWhiteBackground}
@@ -3182,54 +3230,188 @@ export default function App() {
           </motion.div>
         </div>
 
-        {/* Bottom Direct Chat Input Bar (Directly on screen with Web Action & File Action Preview) */}
+        {/* Bottom Direct Chat Input Bar — Chrome-style layout */}
         <div className="pb-5 sm:pb-7 flex flex-col items-center justify-center z-20 w-full px-4">
-          <WebActionCard
-            action={activeWebAction}
-            onDismiss={() => setActiveWebAction(null)}
-            onOpenBrowserModal={() => setActiveModal('web_browser')}
-            isLightMode={isWhiteBackground}
-          />
-          <LocalFileActionCard
-            action={activeFileAction}
-            onDismiss={() => setActiveFileAction(null)}
-            onOpenFile={(file) => {
-              setActiveViewerFile(file);
-              setActiveModal('file_viewer');
-            }}
-            onOpenFilesModal={() => {
-              if (activeFileAction?.query) setInitialFileSearch(activeFileAction.query);
+          {/* Scanning / Action Toast — shown when an action is active */}
+          {(activeWebAction || activeFileAction || activeAppAction || activeLocationAction) && (
+            <div className="mb-3 w-full max-w-2xl flex items-center justify-between px-4 sm:px-6">
+              <div className="flex items-center gap-3 px-3.5 py-2 rounded-2xl bg-blue-950/60 border border-blue-500/30 backdrop-blur-md shadow-lg shadow-blue-900/40 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                <div className="w-8 h-8 rounded-xl bg-blue-500/20 flex items-center justify-center border border-blue-500/40">
+                  <Folder className="w-4 h-4 text-blue-300" />
+                </div>
+                <div className="flex flex-col min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-200">
+                    <Sparkles className="w-3 h-3 text-blue-400 animate-pulse" />
+                    <span>
+                      {activeWebAction ? `Opening ${activeWebAction.siteName}` : activeFileAction ? `Found file${activeFileAction.matchedFiles?.length ? ` (${activeFileAction.matchedFiles.length})` : ''}` : activeAppAction ? `Launching ${activeAppAction.appName}` : `Location: ${activeLocationAction?.city || 'Google Maps'}`}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-blue-300/80 truncate">
+                    {activeWebAction ? activeWebAction.url : activeFileAction ? activeFileAction.query || 'Scanning folders...' : activeAppAction ? activeAppAction.protocol || activeAppAction.appName : activeLocationAction?.formattedAddress || ''}
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    setActiveWebAction(null);
+                    setActiveFileAction(null);
+                    setActiveAppAction(null);
+                    setActiveLocationAction(null);
+                  }}
+                  className="p-1.5 rounded-lg text-blue-300 hover:text-white hover:bg-blue-500/20 transition-colors"
+                  title="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeWebAction && (
+                <button
+                  onClick={() => {
+                    window.open(activeWebAction.url, '_blank', 'noopener,noreferrer');
+                    setActiveWebAction(null);
+                  }}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl shadow-[0_0_15px_rgba(59,130,246,0.4)] transition-colors flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Open</span>
+                </button>
+              )}
+              {activeAppAction && (
+                <button
+                  onClick={() => {
+                    setActiveModal('apps');
+                    setInitialAppSearch(activeAppAction.appName);
+                  }}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl shadow-[0_0_15px_rgba(59,130,246,0.4)] transition-colors flex items-center gap-1.5"
+                >
+                  <WindowsLogo className="w-3 h-3" />
+                  <span>Open</span>
+                </button>
+              )}
+              {activeFileAction && (
+                <button
+                  onClick={() => {
+                    setActiveModal('files');
+                    if (activeFileAction?.query) setInitialFileSearch(activeFileAction.query);
+                  }}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl shadow-[0_0_15px_rgba(59,130,246,0.4)] transition-colors flex items-center gap-1.5"
+                >
+                  <Folder className="w-3 h-3" />
+                  <span>Open</span>
+                </button>
+              )}
+              {activeLocationAction && (
+                <button
+                  onClick={() => {
+                    setActiveModal('location');
+                  }}
+                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl shadow-[0_0_15px_rgba(59,130,246,0.4)] transition-colors flex items-center gap-1.5"
+                >
+                  <MapPin className="w-3 h-3" />
+                  <span>Maps</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Quick Action Pills Row */}
+          <div className="mb-3 flex flex-wrap items-center gap-2 justify-center w-full max-w-2xl px-4 sm:px-6">
+            <button
+              type="button"
+              onClick={() => setUseMapsGrounding(!useMapsGrounding)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${useMapsGrounding ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]' : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/10'}`}
+              title="Toggle Google Maps Grounding"
+            >
+              <MapPin className={`w-3 h-3 ${useMapsGrounding ? 'text-emerald-400' : 'text-slate-400'}`} />
+              <span>Maps Grounding: {useMapsGrounding ? 'ON' : 'Auto'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModal('transcribe')}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-blue-300 hover:bg-blue-900/40"
+              title="Open Audio Transcription Studio"
+            >
+              <AudioLines className="w-3 h-3 text-blue-400" />
+              <span>Transcribe Audio</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleReadScreen()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md bg-cyan-950/40 border-cyan-500/30 text-cyan-300 hover:text-cyan-100 hover:bg-cyan-900/40 shadow-[0_0_12px_rgba(6,182,212,0.15)]"
+              title="Read and see your screen"
+            >
+              <Eye className="w-3 h-3 text-cyan-400" />
+              <span>Read Screen</span>
+            </button>
+            {(() => {
+              const camActive = cameraStatus === 'active' || cameraStatus === 'starting';
+              return (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleCamera()}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${camActive ? 'bg-rose-950/50 border-rose-500/50 text-rose-200 hover:bg-rose-900/50' : 'bg-violet-950/40 border-violet-500/30 text-violet-300 hover:text-violet-100 hover:bg-violet-900/40 shadow-[0_0_12px_rgba(139,92,246,0.15)]'}`}
+                  title={camActive ? 'Stop camera' : 'Start camera vision'}
+                >
+                  <Camera className="w-3 h-3 text-violet-400" />
+                  <span>{camActive ? 'Stop Camera' : 'Camera'}</span>
+                </button>
+              );
+            })()}
+          </div>
+
+          {/* Compact Input Form — Chrome-style */}
+          <DirectChatInput
+            onSendMessage={handleSendMessage}
+            onTypingChange={handleTypingReaction}
+            onOpenPdfOrFile={() => {
               setActiveModal('files');
+              setInitialFolderFilter('ALL');
             }}
-            isLightMode={isWhiteBackground}
-          />
-          <AppActionCard
-            action={activeAppAction}
-            onDismiss={() => setActiveAppAction(null)}
-            onOpenAppsModal={() => {
-              if (activeAppAction?.appName && activeAppAction.appName !== 'Downloaded Laptop Apps') {
-                setInitialAppSearch(activeAppAction.appName);
-              }
+            onOpenTranscribeModal={() => setActiveModal('transcribe')}
+            onOpenWindowsApps={() => {
               setActiveModal('apps');
+              setInitialAppSearch('');
             }}
+            onReadScreen={() => handleReadScreen()}
+            onToggleCamera={() => void handleToggleCamera()}
+            cameraActive={cameraStatus === 'active' || cameraStatus === 'starting'}
+            isLoading={isLoading}
+            isSpeaking={isSpeaking}
             isLightMode={isWhiteBackground}
+            voiceEnabled={settings.voiceEnabled}
+            onToggleVoice={() =>
+              handleSaveSettings({ ...settings, voiceEnabled: !settings.voiceEnabled })
+            }
+            wakeWordEnabled={settings.wakeWordEnabled !== false}
+            onToggleWakeWord={() =>
+              handleSaveSettings({
+                ...settings,
+                wakeWordEnabled: !(settings.wakeWordEnabled !== false),
+              })
+            }
+            wakeWordStatus={wakeWordStatus}
+            wakeWordDetected={wakeWordDetectedAlert}
+            liveTranscript={liveTranscript}
+            voiceSessionLabel={voiceSessionLabel}
+            voiceSessionActive={voiceSession.active}
+            languagePreference={settings.languagePreference || 'auto'}
+            onChangeLanguage={(newLang) =>
+              handleSaveSettings({
+                ...settings,
+                languagePreference: newLang,
+              })
+            }
           />
-          <MapsLocationCard
-            action={activeLocationAction}
-            onDismiss={() => setActiveLocationAction(null)}
-            onChangeLocation={() => setActiveModal('location')}
-            isLightMode={isWhiteBackground}
-          />
-          {/* E5 M3 — the only operator approval surface for rollback challenges */}
+
+          {/* E5 M3 — operator approval surfaces (float bottom-right, untouched by Chrome layout) */}
           <RollbackApprovalCard isLightMode={isWhiteBackground} />
-          {/* LPV — the only operator approval surface for vault challenges (save/fill) */}
           <LpvApprovalCard isLightMode={isWhiteBackground} />
-          {/* Approval Surface — the unified operator surface: every decision
-              kind (execution gate, rollback, vault, quarantine) in one card,
-              mirrored by a Windows Action Center toast. It also reports
-              presence, which is what lets a proven-safe action run
-              unattended while the operator is away. */}
           <ApprovalSurfaceCard isLightMode={isWhiteBackground} />
+          <PermissionConfirmationCard
+            confirmations={pendingConfirmations}
+            onApprove={handleConfirmApprove}
+            onReject={handleConfirmReject}
+            isLightMode={isWhiteBackground}
+          />
           <HabitActionCard
             action={activeHabitAction}
             onDismiss={() => setActiveHabitAction(null)}

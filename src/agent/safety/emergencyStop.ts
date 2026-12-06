@@ -12,12 +12,18 @@ export class EmergencyStop {
   private reason: string | null = null;
   private activatedAt: number | null = null;
   private hooks: ((reason: string) => void)[] = [];
+  private deactivateHooks: (() => void)[] = [];
 
   constructor(private audit?: SafetyAuditLog) {}
 
   /** Register a side-effect-free reaction (e.g. bridge: core.cancelAll() + revoke temporary grants). */
   onActivate(hook: (reason: string) => void): void {
     this.hooks.push(hook);
+  }
+
+  /** Register a reaction fired when the stop is deactivated (e.g. surface server-side caveats). */
+  onDeactivate(hook: () => void): void {
+    this.deactivateHooks.push(hook);
   }
 
   activate(reason: string): { active: boolean; reason: string } {
@@ -44,6 +50,13 @@ export class EmergencyStop {
     this.reason = null;
     this.activatedAt = null;
     this.audit?.append({ kind: 'emergency_resume', reason: `resumed after: ${reason ?? 'stop'}` });
+    for (const hook of this.deactivateHooks) {
+      try {
+        hook();
+      } catch {
+        // a deactivate hook must never break the resume
+      }
+    }
   }
 
   isActive(): boolean {

@@ -196,6 +196,225 @@ async function waitUntil(pred: () => boolean, timeoutMs = 3000, step = 25): Prom
   assert(monitor.status().health === 'STOPPED', 'graceful stop -> STOPPED');
 }
 
+// =========================================================== 8b. Enhanced queue overflow: smart eviction + pressure + recovery
+{
+  console.log('8b. Enhanced queue overflow: smart eviction, pressure states, recovery');
+
+  // 8b-1. Smart eviction: creates preserved over deletes when buffer is full.
+  {
+    const overflowAudits: Array<{ kind: string } & Record<string, unknown>> = [];
+    const mon = new ProcessMonitor({
+      transportFactory: () => new FakeTransport(),
+      snapshotFn: FAKE_SNAPSHOT_FN,
+      maxEventBuffer: 4,
+      maxInventory: 50,
+      audit: (e) => overflowAudits.push(e),
+    });
+    await mon.start();
+    const tt = (mon as unknown as { transport: FakeTransport }).transport as FakeTransport;
+
+    // Fill buffer with 4 events: 2 creates, 2 deletes.
+    tt.emit(KPM_CREATE(5001, 'a.exe', 4000));
+    tt.emit(KPM_CREATE(5002, 'b.exe', 4000));
+    tt.emit(KPM_DELETE(5001, 'a.exe'));
+    tt.emit(KPM_DELETE(5002, 'b.exe'));
+    let st = mon.status();
+    assert(st.queueSize === 4, '8b-1: buffer filled to 4');
+
+    // Incoming delete while full: incoming delete dropped, buffer contents preserved.
+    tt.emit(KPM_DELETE(5003, 'c.exe'));
+    st = mon.status();
+    assert(st.eventsDropped === 1, '8b-1: incoming delete dropped when buffer full');
+    assert(st.queueSize === 4, '8b-1: buffer size unchanged (incoming delete not added)');
+
+    // Incoming create while full: oldest delete evicted, create admitted.
+    tt.emit(KPM_CREATE(5004, 'd.exe', 4000));
+    st = mon.status();
+    assert(st.eventsDropped === 2, '8b-1: one old event evicted for incoming create');
+    assert(st.queueSize === 4, '8b-1: buffer size unchanged (evicted + pushed)');
+    const dEntry = mon.lookup(5004);
+    assert(dEntry?.name === 'd.exe', '8b-1: incoming create admitted to buffer');
+
+    // Overflow audited on onset (not silent).
+    assert(overflowAudits.some((a) => a.kind === 'process_monitor_queue_overflow'), '8b-1: overflow audited on onset');
+
+    // Pressure is overflowing while drops are occurring.
+    assert(st.queuePressure === 'overflowing', `8b-1: pressure overflowing during drops (got ${st.queuePressure})`);
+
+    mon.stop();
+  }
+
+  // 8b-2. Pressure transitions: normal → pressured → overflowing → normal (recovery).
+  {
+    const pressureAudits: Array<{ kind: string } & Record<string, unknown>> = [];
+    const mon = new ProcessMonitor({
+      transportFactory: () => new FakeTransport(),
+      snapshotFn: FAKE_SNAPSHOT_FN,
+      maxEventBuffer: 5,
+      maxInventory: 50,
+      audit: (e) => pressureAudits.push(e),
+    });
+    await mon.start();
+    const tt = (mon as unknown as { transport: FakeTransport }).transport as FakeTransport;
+
+    // Start in normal pressure.
+    let st = mon.status();
+    assert(st.queuePressure === 'normal', '8b-2: pressure starts normal');
+
+    // Fill buffer past 80% (5 * 0.8 = 4) → pressured (4 creates = 4/5).
+    tt.emit(KPM_CREATE(6001, 'p1.exe', 4000));
+    tt.emit(KPM_CREATE(6002, 'p2.exe', 4000));
+    tt.emit(KPM_CREATE(6003, 'p3.exe', 4000));
+    tt.emit(KPM_CREATE(6004, 'p4.exe', 4000));
+    st = mon.status();
+    assert(st.queuePressure === 'pressured', `8b-2: pressure pressured at 80%+ (got ${st.queuePressure})`);
+    assert(pressureAudits.some((a) => a.kind === 'process_monitor_queue_pressured'), '8b-2: pressured audited');
+
+    // 5th create fills the buffer (5/5) but causes no drop yet — still pressured.
+    tt.emit(KPM_CREATE(6005, 'p5.exe', 4000));
+    st = mon.status();
+    assert(st.queueSize === 5, '8b-2: buffer full (5/5) after 5th create');
+    assert(st.queuePressure === 'pressured', `8b-2: full buffer but no drop yet → pressured (got ${st.queuePressure})`);
+    assert(st.eventsDropped === 0, '8b-2: no drops yet');
+
+    // 6th create → first drop → overflowing.
+    tt.emit(KPM_CREATE(6006, 'p6.exe', 4000));
+    st = mon.status();
+    assert(st.queuePressure === 'overflowing', `8b-2: pressure overflowing on first drop (got ${st.queuePressure})`);
+    assert(st.eventsDropped === 1, '8b-2: first drop counted');
+
+    // Overflow audited (not silent).
+    assert(pressureAudits.some((a) => a.kind === 'process_monitor_queue_overflow'), '8b-2: overflow audited');
+
+    // Sustained drops: 7th, 8th creates keep the buffer full → pressure stays overflowing.
+    tt.emit(KPM_CREATE(6007, 'p7.exe', 4000));
+    tt.emit(KPM_CREATE(6008, 'p8.exe', 4000));
+    st = mon.status();
+    assert(st.queuePressure === 'overflowing', `8b-2: pressure stays overflowing during sustained drops (got ${st.queuePressure})`);
+    assert(st.eventsDropped === 3, '8b-2: sustained drops counted (3)');
+
+    // Sustain audit fires every 50 drops — not yet with only 3 drops.
+    const sustainAudits = pressureAudits.filter((a) => a.kind === 'process_monitor_queue_overflow' && (a as any).sustained);
+    assert(sustainAudits.length === 0, '8b-2: no sustain audit with <50 drops');
+
+    // Recovery: once the clock passes the 2s quiet window, status() derives
+    // pressure from lastDropAt and recovers to normal (deterministic test in
+    // 8b-3). Here we just confirm overflowing while drops are recent.
+    assert(st.queuePressure === 'overflowing', '8b-2: pressure overflowing while drops are recent');
+
+    mon.stop();
+  }
+
+  // 8b-3. Recovery audit fires deterministically when clock passes the 2s quiet window.
+  {
+    let CLOCK = 1_000_000;
+    const now = () => CLOCK;
+    const recoveryAudits: Array<{ kind: string } & Record<string, unknown>> = [];
+    const mon = new ProcessMonitor({
+      transportFactory: () => new FakeTransport(),
+      snapshotFn: FAKE_SNAPSHOT_FN,
+      maxEventBuffer: 3,
+      maxInventory: 50,
+      now,
+      audit: (e) => recoveryAudits.push(e),
+    });
+    await mon.start();
+    const tt = (mon as unknown as { transport: FakeTransport }).transport as FakeTransport;
+
+    // Overflow: 5 creates into buffer of 3 → 2 drops → overflowing.
+    for (let i = 0; i < 5; i++) tt.emit(KPM_CREATE(7000 + i, 'r.exe', 4000));
+    let st = mon.status();
+    assert(st.queuePressure === 'overflowing', '8b-3: overflowing after drops');
+    assert(st.eventsDropped === 2, '8b-3: 2 drops');
+
+    // Advance clock past the 2s quiet window. Drops have stopped, so pressure
+    // transitions overflowing → pressured (buffer still saturated at 3/3 but
+    // no longer dropping). status() re-evaluates from lastDropAt.
+    CLOCK += 3_000;
+    st = mon.status();
+    assert(st.queuePressure === 'pressured', `8b-3: pressure recovered to pressured after quiet window (got ${st.queuePressure})`);
+
+    // The overflowing→pressured transition is audited as a pressured onset.
+    assert(
+      recoveryAudits.some((a) => a.kind === 'process_monitor_queue_pressured' && (a as any).from === 'overflowing'),
+      '8b-3: overflowing → pressured transition audited',
+    );
+
+    mon.stop();
+  }
+
+  // 8b-4. Metadata-only: overflow audit records carry no process names/paths.
+  {
+    const leakAudits: Array<{ kind: string } & Record<string, unknown>> = [];
+    const mon = new ProcessMonitor({
+      transportFactory: () => new FakeTransport(),
+      snapshotFn: FAKE_SNAPSHOT_FN,
+      maxEventBuffer: 2,
+      maxInventory: 50,
+      audit: (e) => leakAudits.push(e),
+    });
+    await mon.start();
+    const tt = (mon as unknown as { transport: FakeTransport }).transport as FakeTransport;
+
+    // Force overflow: 5 creates into buffer of 2.
+    for (let i = 0; i < 5; i++) tt.emit(KPM_CREATE(8000 + i, 'leak-check.exe', 4000));
+    const auditDump = JSON.stringify(leakAudits);
+    const leakTokens = ['leak-check.exe', '8000', '8001', '8002', '8003', '8004'];
+    for (const token of leakTokens) {
+      assert(!auditDump.includes(token), `8b-4: audit record contains no "${token}"`);
+    }
+    assert(leakAudits.some((a) => a.kind === 'process_monitor_queue_overflow'), '8b-4: overflow audited');
+
+    mon.stop();
+  }
+
+  // 8b-5. Overflow does NOT trigger emergency stop — monitor stays visibility-only.
+  {
+    const bus = new AgentEventBus();
+    const registry = new ToolRegistry(bus);
+    const permissions = new PermissionManager();
+    const scoped = new ScopedPermissionManager();
+    const audit = new SafetyAuditLog();
+    const emergencyStop = new EmergencyStop(audit);
+    const gate = new SafetyGate({ permissions, scoped, emergencyStop, audit });
+    registry.setSafetyGate(gate);
+    registry.registerAll(createProcessMonitorTools());
+
+    // Activate emergency stop first.
+    emergencyStop.activate('pre-existing stop for overflow test');
+    assert(emergencyStop.isActive(), '8b-5: emergency stop active before overflow test');
+
+    // Simulate a buffer overflow via a small monitor.
+    const mon = new ProcessMonitor({
+      transportFactory: () => new FakeTransport(),
+      snapshotFn: FAKE_SNAPSHOT_FN,
+      maxEventBuffer: 1,
+      maxInventory: 50,
+    });
+    await mon.start();
+    const tt = (mon as unknown as { transport: FakeTransport }).transport as FakeTransport;
+    tt.emit(KPM_CREATE(9001, 'overflow.exe', 4000));
+    tt.emit(KPM_CREATE(9002, 'overflow2.exe', 4000));
+    const st = mon.status();
+    assert(st.eventsDropped >= 1, '8b-5: overflow occurred');
+    assert(st.queuePressure === 'overflowing', '8b-5: pressure overflowing');
+
+    // Emergency stop must NOT have been triggered by the overflow.
+    assert(emergencyStop.isActive(), '8b-5: emergency stop still active (not changed by overflow)');
+    assert(emergencyStop.status().reason === 'pre-existing stop for overflow test', '8b-5: stop reason unchanged');
+
+    // The status tool still works (safe class) under the stop.
+    const statusTool = registry.get('processMonitor.status');
+    assert(statusTool !== undefined, '8b-5: status tool registered');
+    const ctx = { taskId: 't', stepId: 's', signal: new AbortController().signal, memory: {} };
+    const result = await registry.execute('processMonitor.status', {}, ctx);
+    assert((result.metadata?.safety as any)?.decision === 'allow', '8b-5: status tool allowed under emergency stop');
+
+    mon.stop();
+    emergencyStop.deactivate();
+  }
+}
+
 // =========================================================== 9-10. Subscription failure, crash + recovery
 {
   console.log('9-10. Subscription failure, worker crash and recovery');

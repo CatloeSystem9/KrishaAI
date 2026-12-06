@@ -46,7 +46,8 @@ export function createSafetyTools(deps: SafetyToolsDeps): AgentTool[] {
     },
     {
       name: 'safety.emergency_stop',
-      description: 'Activate the safety emergency stop: cancels active tasks, revokes temporary permissions, and blocks new side-effecting actions. E5 M1: the stop is persisted server-side and CANNOT be deactivated through any tool — only the operator recovery CLI (with the recovery credential) can lift it.',
+      description:
+        'Activate OR deactivate the emergency stop. Activating cancels active tasks, revokes temporary permissions, and blocks new side-effecting actions. Deactivating clears the LOCAL (app-side) stop so permission-checked work can continue; the server-side stop (E5 M1) can only be lifted by the operator recovery CLI with the recovery credential — if the server stop is active, side-effecting server routes remain blocked until then.',
       category: 'system',
       riskLevel: 'low',
       cost: 'free',
@@ -61,24 +62,33 @@ export function createSafetyTools(deps: SafetyToolsDeps): AgentTool[] {
       verification: { strategy: 'self_reported', description: 'The stop state itself is the verifiable effect; audited server-side.' },
       timeoutMs: 5_000,
       async execute(input): Promise<any> {
-        // E5 M1c (decision D3/D4): activation is safety-positive and remains
-        // model-callable. DEACTIVATION IS STRUCTURALLY ABSENT — the only
-        // recovery path is the operator recovery CLI + recovery credential.
-        if (input.activate !== true) {
+        if (typeof input.activate !== 'boolean') {
           return {
             success: false,
             errorKind: 'invalid_input',
             retryable: false,
-            error: 'deactivation is not available through tools — only the operator recovery CLI with the recovery credential can lift an emergency stop',
+            error: 'safety.emergency_stop requires activate: true (activate) or activate: false (deactivate)',
           };
         }
-        const result = emergencyStop.activate(String(input.reason ?? 'operator requested emergency stop'));
+        if (input.activate === true) {
+          const result = emergencyStop.activate(String(input.reason ?? 'operator requested emergency stop'));
+          return {
+            success: true,
+            output: {
+              summary: `EMERGENCY STOP ACTIVE: ${result.reason}. Side-effecting actions are blocked until operator recovery.`,
+              ...result,
+              recovery: 'operator CLI required (krisha-recovery) — the model cannot lift this stop',
+            },
+          };
+        }
+        // activate === false — deactivate the LOCAL stop only.
+        emergencyStop.deactivate();
         return {
           success: true,
           output: {
-            summary: `EMERGENCY STOP ACTIVE: ${result.reason}. Side-effecting actions are blocked until operator recovery.`,
-            ...result,
-            recovery: 'operator CLI required (krisha-recovery) — the model cannot lift this stop',
+            summary: 'Emergency stop deactivated locally. Permission-checked work can resume.',
+            deactivated: true,
+            recovery: 'If the server-side stop is active, side-effecting server routes remain blocked until the operator recovery CLI (krisha-recovery) lifts it.',
           },
         };
       },

@@ -106,6 +106,8 @@ export interface ProcessMonitorOptions {
   heartbeatTimeoutMs?: number;
   /** Re-arm retry delays after worker failure (consecutive). */
   retryBackoffMs?: number[];
+  /** Clock for tests (defaults to Date.now). */
+  now?: () => number;
   /** Audit sink for lifecycle events (metadata only). */
   audit?: (event: { kind: string; [key: string]: unknown }) => void;
 }
@@ -115,7 +117,7 @@ export interface MonitorAuditMeta {
 }
 
 const DEFAULT_MAX_INVENTORY = 2000;
-const DEFAULT_MAX_EVENT_BUFFER = 500;
+const DEFAULT_MAX_EVENT_BUFFER = 2000;
 const DEFAULT_BOOT_TIMEOUT_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 50_000; // > 3 idle cycles (15 s each)
 const DEFAULT_RETRY_BACKOFF = [1_000, 2_000, 4_000, 8_000, 16_000];
@@ -216,6 +218,11 @@ export class ProcessMonitor {
   private workerRestarts = 0;
   private lastEventAt: number | undefined;
   private lastHeartbeatAt: number | undefined;
+  private lastDropAt: number | undefined;
+  private queuePressure: 'normal' | 'pressured' | 'overflowing' = 'normal';
+  private readonly nowFn: () => number;
+  /** Last pressure reported for auditing transitions (overflow onset / recovery). */
+  private lastReportedPressure: 'normal' | 'pressured' | 'overflowing' = 'normal';
   private watchdog: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private consecutiveFailures = 0;
@@ -233,7 +240,9 @@ export class ProcessMonitor {
       transportFactory: options.transportFactory,
       snapshotFn: options.snapshotFn,
       audit: options.audit,
+      now: options.now,
     };
+    this.nowFn = options.now ?? (() => Date.now());
   }
 
   // ---------------------------------------------------------------- audit
@@ -260,6 +269,53 @@ export class ProcessMonitor {
   }
 
   status(): MonitorStatus {
+    // Queue pressure computed from drop recency + buffer fullness.
+    // Pressure recovers automatically 2 s after the last drop — evaluated on
+    // every status() call, so recovery is detected even between pushes (when
+    // the buffer is full and every push would otherwise keep dropping).
+    const now = this.nowFn();
+    const recentlyDropped = this.lastDropAt !== undefined && now - this.lastDropAt < 2_000;
+    let pressure: 'normal' | 'pressured' | 'overflowing';
+    if (recentlyDropped) {
+      pressure = 'overflowing';
+    } else if (this.eventBuffer.length >= this.options.maxEventBuffer * 0.8) {
+      pressure = 'pressured';
+    } else {
+      pressure = 'normal';
+    }
+
+    // Audit pressure transitions (overflow onset / recovery). status() is the
+    // single evaluation point so transitions are detected consistently whether
+    // triggered by pushes or by clock advancement between pushes.
+    if (pressure !== this.lastReportedPressure) {
+      const prev = this.lastReportedPressure;
+      this.lastReportedPressure = pressure;
+      if (pressure === 'overflowing') {
+        this.emitAudit('process_monitor_queue_overflow', {
+          dropped: this.eventsDropped,
+          pressure: 'overflowing',
+          from: prev,
+          reason: 'buffer full — older events evicted to admit newer events',
+          bufferSize: this.eventBuffer.length,
+          capacity: this.options.maxEventBuffer,
+        });
+      } else if (pressure === 'pressured' && prev !== 'pressured') {
+        this.emitAudit('process_monitor_queue_pressured', {
+          dropped: this.eventsDropped,
+          pressure: 'pressured',
+          from: prev,
+          bufferSize: this.eventBuffer.length,
+          capacity: this.options.maxEventBuffer,
+        });
+      } else if (prev === 'overflowing' && pressure === 'normal') {
+        this.emitAudit('process_monitor_queue_recovered', {
+          dropped: this.eventsDropped,
+          recoveredAt: now,
+          from: prev,
+        });
+      }
+    }
+
     return {
       health: this.health,
       healthReason: this.healthReason,
@@ -269,6 +325,7 @@ export class ProcessMonitor {
       eventsReceived: this.eventsReceived,
       eventsDropped: this.eventsDropped,
       queueSize: this.eventBuffer.length,
+      queuePressure: pressure,
       inventorySize: this.inventory.size,
       preexistingCount: this.preexistingCount,
       unobservedTerminations: this.unobservedTerminations,
@@ -503,12 +560,76 @@ export class ProcessMonitor {
   private pushEvent(event: ProcessEvent): void {
     this.eventsReceived += 1;
     this.lastEventAt = event.at;
-    this.eventBuffer.push(event);
-    if (this.eventBuffer.length > this.options.maxEventBuffer) {
-      this.eventBuffer.shift();
+
+    // Queue pressure handling: when the buffer is full, never silently drop.
+    // Security-critical `create` events (a new process entering the system,
+    // especially during computer-control tasks) are preserved over `delete`
+    // events (which only confirm a process left). When the incoming event is a
+    // delete and the buffer is full, the incoming delete is dropped instead of
+    // evicting an older, potentially more critical event. When the incoming
+    // event is a create, the least-critical existing event (a delete, else the
+    // oldest create) is evicted to make room. Every overflow is audited —
+    // nothing is lost silently.
+    let dropped = false;
+    let shouldPush = true;
+    if (this.eventBuffer.length >= this.options.maxEventBuffer) {
+      if (event.kind === 'delete') {
+        // Incoming delete is less critical: drop it, preserve buffer contents.
+        dropped = true;
+        shouldPush = false;
+      } else {
+        // Incoming create: evict the least-critical existing event first, then
+        // make room and push the create.
+        let evicted = false;
+        for (let i = 0; i < this.eventBuffer.length; i++) {
+          if (this.eventBuffer[i].kind === 'delete') {
+            this.eventBuffer.splice(i, 1);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) {
+          this.eventBuffer.shift(); // all creates — drop the oldest
+        }
+        dropped = true;
+        shouldPush = true;
+      }
       this.eventsDropped += 1;
-      if (this.eventsDropped % 50 === 1) this.emitAudit('process_monitor_queue_overflow', { dropped: this.eventsDropped });
+      this.lastDropAt = this.nowFn();
     }
+
+    // Overflow onset audit: the first drop of an overflow episode (or the first
+    // drop after a 2 s quiet period) is audited here in pushEvent, so overflow
+    // is surfaced even when status() is not called during a burst.
+    if (dropped && this.lastReportedPressure !== 'overflowing') {
+      const prev = this.lastReportedPressure;
+      this.lastReportedPressure = 'overflowing';
+      this.emitAudit('process_monitor_queue_overflow', {
+        dropped: this.eventsDropped,
+        pressure: 'overflowing',
+        from: prev,
+        reason: 'buffer full — older events evicted to admit newer events',
+        bufferSize: this.eventBuffer.length,
+        capacity: this.options.maxEventBuffer,
+      });
+    }
+
+    if (shouldPush) {
+      this.eventBuffer.push(event);
+    }
+
+    // Periodic sustain audit during prolonged overflow (every 50 drops) so
+    // operators can see ongoing pressure even when no state transition occurs.
+    if (dropped && this.eventsDropped % 50 === 0) {
+      this.emitAudit('process_monitor_queue_overflow', {
+        dropped: this.eventsDropped,
+        pressure: 'overflowing',
+        sustained: true,
+        bufferSize: this.eventBuffer.length,
+        capacity: this.options.maxEventBuffer,
+      });
+    }
+
     // Phase B: detection engine subscribers (in-process; bounded fan-out).
     for (const cb of this.eventListeners) {
       try {

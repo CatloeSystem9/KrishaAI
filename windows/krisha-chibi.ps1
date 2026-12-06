@@ -464,7 +464,8 @@ $animTimer.Add_Tick({
         } else {
             if (($script:tickCount % 4) -eq 0) {
                 $script:talkFrame = -not $script:talkFrame
-                Set-ChibiPose $(if ($script:talkFrame) { 'talk' } else { 'idle' })
+                $talkPose = if ($script:sprites.ContainsKey('talk')) { 'talk' } elseif ($script:sprites.ContainsKey('happy')) { 'happy' } else { 'idle' }
+                Set-ChibiPose $(if ($script:talkFrame) { $talkPose } else { 'idle' })
             }
             return
         }

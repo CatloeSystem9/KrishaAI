@@ -8,7 +8,6 @@ import {
   VolumeX,
   Loader2,
   Sparkles,
-  Radio,
   Paperclip,
   Globe,
   AudioLines,
@@ -17,6 +16,7 @@ import {
   Camera,
   X,
   Check,
+  Radio,
 } from 'lucide-react';
 import { LanguagePreference } from '../types';
 import { AudioRecordingSession, transcribeAudio } from '../utils/transcribeService';
@@ -102,16 +102,12 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
   }, []);
 
   const handleStartRecording = async () => {
-    // Step 5: pressing the mic while Krix speaks is a confirmed barge-in —
-    // stop her playback FIRST so the recording never captures her own voice.
     getConversationTurnManager().requestBargeIn();
     try {
       const session = new AudioRecordingSession();
       session.onVolumeChange = (vol) => {
         setRecordVolume(vol);
       };
-      // Step 3: detectable microphone failures are reported to the inactivity
-      // tracker as failures — never as ordinary conversational silence.
       session.onMutedDetected = () => {
         getConversationInactivityTracker().reportMicIssue('microphone_permission_denied');
       };
@@ -125,7 +121,6 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
       }, 1000);
     } catch (err: any) {
       console.warn('Microphone recording error:', err);
-      // Step 3: map the getUserMedia failure to a content-free diagnostic kind.
       const name = String(err?.name || '');
       if (name === 'NotAllowedError' || name === 'SecurityError') {
         getConversationInactivityTracker().reportMicIssue('microphone_permission_denied');
@@ -148,8 +143,6 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
       setIsRecording(false);
       setIsTranscribing(true);
       const { base64, mimeType } = await sessionRef.current.stop();
-
-      // Transcribe with gemini-3.5-transcribe
       const result = await transcribeAudio(base64, mimeType);
       setIsTranscribing(false);
 
@@ -159,8 +152,6 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
         onTypingChange?.(text);
 
         if (sendImmediately && text) {
-          // Step 3: a successfully transcribed + sent voice message is
-          // meaningful activity (also proves the microphone path recovered).
           getConversationInactivityTracker().notifyActivity('transcribed_speech');
           onSendMessage(text, useMapsGrounding);
           setInputText('');
@@ -220,7 +211,7 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
     <div className="w-full max-w-2xl px-4 sm:px-6 flex flex-col items-center">
       {/* Top Status Bar: Wake-word indicator & Quick feature pills */}
       <div className="mb-2 flex items-center gap-2 flex-wrap justify-center">
-        {/* Wake-Word Status Pill / Indicator */}
+        {/* Wake-Word Status Pill */}
         <AnimatePresence>
           {wakeWordEnabled && (
             <motion.button
@@ -229,17 +220,7 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
               exit={{ opacity: 0, y: 4 }}
               type="button"
               onClick={onToggleWakeWord}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all backdrop-blur-md cursor-pointer border ${
-                voiceSessionActive
-                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
-                  : wakeWordDetected
-                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
-                  : isSpeaking
-                  ? 'bg-slate-800/40 border-slate-700/40 text-slate-400'
-                  : isLightMode
-                  ? 'bg-white/80 border-blue-200 text-blue-700 shadow-sm'
-                  : 'bg-blue-950/40 border-blue-500/30 text-blue-300 shadow-[0_0_15px_rgba(30,58,138,0.2)]'
-              }`}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all backdrop-blur-md cursor-pointer border ${voiceSessionActive ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]' : wakeWordDetected ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]' : isSpeaking ? 'bg-slate-800/40 border-slate-700/40 text-slate-400' : isLightMode ? 'bg-white/80 border-blue-200 text-blue-700 shadow-sm' : 'bg-blue-950/40 border-blue-500/30 text-blue-300 shadow-[0_0_15px_rgba(30,58,138,0.2)]'}`}
               title="Click to toggle automatic wake-word listening"
             >
               {voiceSessionLabel ? (
@@ -273,14 +254,8 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
         <button
           type="button"
           onClick={() => setUseMapsGrounding(!useMapsGrounding)}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${
-            useMapsGrounding
-              ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
-              : isLightMode
-              ? 'bg-slate-100/90 border-slate-300 text-slate-600 hover:text-emerald-700'
-              : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-emerald-300'
-          }`}
-          title="Toggle Google Maps Grounding (gemini-3.5-flash with googleMaps tool)"
+          className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${useMapsGrounding ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]' : isLightMode ? 'bg-slate-100/90 border-slate-300 text-slate-600 hover:text-emerald-700' : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-emerald-300'}`}
+          title="Toggle Google Maps Grounding"
         >
           <MapPin className={`w-3 h-3 ${useMapsGrounding ? 'text-emerald-400' : 'text-slate-400'}`} />
           <span>Maps Grounding: {useMapsGrounding ? 'ON' : 'Auto'}</span>
@@ -291,12 +266,8 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
           <button
             type="button"
             onClick={onOpenTranscribeModal}
-            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${
-              isLightMode
-                ? 'bg-slate-100/90 border-slate-300 text-slate-600 hover:text-blue-700'
-                : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-blue-300'
-            }`}
-            title="Open Audio Transcription Studio (Microphone & Audio Files with gemini-3.5-transcribe)"
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${isLightMode ? 'bg-slate-100/90 border-slate-300 text-slate-600 hover:text-blue-700' : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-blue-300'}`}
+            title="Open Audio Transcription Studio"
           >
             <AudioLines className="w-3 h-3 text-blue-400" />
             <span>Transcribe Audio</span>
@@ -308,31 +279,21 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
           <button
             type="button"
             onClick={onReadScreen}
-            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${
-              isLightMode
-                ? 'bg-cyan-50/90 border-cyan-300 text-cyan-800 hover:text-cyan-950 hover:bg-cyan-100'
-                : 'bg-cyan-950/40 border-cyan-500/30 text-cyan-300 hover:text-cyan-100 hover:bg-cyan-900/40 shadow-[0_0_12px_rgba(6,182,212,0.15)]'
-            }`}
-            title="Read and see your screen with Gemini Vision"
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${isLightMode ? 'bg-cyan-50/90 border-cyan-300 text-cyan-800 hover:text-cyan-950 hover:bg-cyan-100' : 'bg-cyan-950/40 border-cyan-500/30 text-cyan-300 hover:text-cyan-100 hover:bg-cyan-900/40 shadow-[0_0_12px_rgba(6,182,212,0.15)]'}`}
+            title="Read and see your screen"
           >
             <Eye className="w-3 h-3 text-cyan-400" />
             <span>Read Screen</span>
           </button>
         )}
 
-        {/* Step 6 — Camera Vision Pill: explicit camera activation control. */}
+        {/* Step 6 — Camera Vision Pill */}
         {onToggleCamera && (
           <button
             type="button"
             onClick={onToggleCamera}
-            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${
-              cameraActive
-                ? 'bg-rose-950/50 border-rose-500/50 text-rose-200 hover:bg-rose-900/50 shadow-[0_0_12px_rgba(244,63,94,0.25)]'
-                : isLightMode
-                ? 'bg-violet-50/90 border-violet-300 text-violet-800 hover:text-violet-950 hover:bg-violet-100'
-                : 'bg-violet-950/40 border-violet-500/30 text-violet-300 hover:text-violet-100 hover:bg-violet-900/40 shadow-[0_0_12px_rgba(139,92,246,0.15)]'
-            }`}
-            title={cameraActive ? 'Stop the camera immediately' : 'Start camera vision (you will be asked for permission)'}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${cameraActive ? 'bg-rose-950/50 border-rose-500/50 text-rose-200 hover:bg-rose-900/50 shadow-[0_0_12px_rgba(244,63,94,0.25)]' : isLightMode ? 'bg-violet-50/90 border-violet-300 text-violet-800 hover:text-violet-950 hover:bg-violet-100' : 'bg-violet-950/40 border-violet-500/30 text-violet-300 hover:text-violet-100 hover:bg-violet-900/40 shadow-[0_0_12px_rgba(139,92,246,0.15)]'}`}
+            title={cameraActive ? 'Stop the camera immediately' : 'Start camera vision'}
           >
             <Camera className="w-3 h-3 text-violet-400" />
             <span>{cameraActive ? 'Stop Camera' : 'Camera'}</span>
@@ -355,7 +316,6 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
                 <span className="text-xs font-semibold text-red-200">
                   Recording microphone ({formatSec(recordSeconds)})
                 </span>
-                {/* Mini audio volume bars */}
                 <div className="flex items-center gap-1 h-4">
                   {[0.4, 0.8, 1.0, 0.6, 0.9, 0.3].map((m, i) => (
                     <div
@@ -367,7 +327,6 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
                 </div>
               </div>
             </div>
-
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -382,7 +341,7 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
                 type="button"
                 onClick={() => handleStopRecording(true)}
                 className="p-1.5 px-3 rounded-xl text-xs font-semibold text-white bg-red-600 hover:bg-red-500 shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="Finish recording and transcribe with gemini-3.5-transcribe"
+                title="Finish recording and transcribe"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>Transcribe & Send</span>
@@ -410,34 +369,18 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
       {/* Action Transparency: live activity stream, directly above the input */}
       {aboveInput}
 
-      {/* Main Input Form */}
+      {/* Main Input Form — Chrome-style compact */}
       <form
         onSubmit={handleSend}
-        className={`w-full relative flex items-center rounded-2xl sm:rounded-full p-1.5 sm:p-2 backdrop-blur-md transition-all duration-500 ${
-          wakeWordDetected
-            ? 'border-emerald-500 shadow-[0_0_35px_rgba(16,185,129,0.4)]'
-            : isLightMode
-            ? 'bg-white/95 border border-slate-300/80 shadow-[0_10px_35px_rgba(0,0,0,0.08)] focus-within:border-blue-500 focus-within:shadow-[0_10px_35px_rgba(59,130,246,0.15)]'
-            : 'bg-white/[0.045] border border-white/[0.08] hover:border-blue-400/30 focus-within:border-blue-400/45'
-        }`}
+        className={`w-full relative flex items-center rounded-2xl sm:rounded-full p-1.5 sm:p-2 backdrop-blur-md transition-all duration-500 ${wakeWordDetected ? 'border-emerald-500 shadow-[0_0_35px_rgba(16,185,129,0.4)]' : isLightMode ? 'bg-white/95 border border-slate-300/80 shadow-[0_10px_35px_rgba(0,0,0,0.08)] focus-within:border-blue-500 focus-within:shadow-[0_10px_35px_rgba(59,130,246,0.15)]' : 'bg-white/[0.045] border border-white/[0.08] hover:border-blue-400/30 focus-within:border-blue-400/45'}`}
       >
-        {/* Microphone Button (Audio Transcription with gemini-3.5-transcribe) */}
+        {/* Microphone Button */}
         <button
           type="button"
           onClick={toggleRecording}
           id="btn-voice-input"
-          className={`p-2.5 sm:p-3 rounded-full transition-all cursor-pointer flex-shrink-0 ${
-            isRecording
-              ? 'bg-rose-600 text-white shadow-[0_0_15px_rgba(225,29,72,0.5)] animate-pulse'
-              : isLightMode
-              ? 'bg-slate-100 text-slate-600 hover:text-blue-600 hover:bg-slate-200'
-              : 'bg-[#0b1020] text-slate-400 hover:text-blue-300 hover:bg-[#101830]'
-          }`}
-          title={
-            isRecording
-              ? 'Recording microphone... Click to stop and transcribe'
-              : 'Record audio with microphone (transcribed by gemini-3.5-transcribe)'
-          }
+          className={`p-2 sm:p-2.5 rounded-full transition-all cursor-pointer flex-shrink-0 ${isRecording ? 'bg-rose-600 text-white shadow-[0_0_15px_rgba(225,29,72,0.5)] animate-pulse' : isLightMode ? 'bg-slate-100 text-slate-600 hover:text-blue-600 hover:bg-slate-200' : 'bg-[#0b1020] text-slate-400 hover:text-blue-300 hover:bg-[#101830]'}`}
+          title={isRecording ? 'Recording microphone... Click to stop and transcribe' : 'Record audio'}
         >
           {isRecording ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
         </button>
@@ -447,11 +390,7 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
           <button
             type="button"
             onClick={onOpenPdfOrFile}
-            className={`p-2 rounded-full transition-colors cursor-pointer flex-shrink-0 ${
-              isLightMode
-                ? 'text-slate-500 hover:text-blue-600 hover:bg-slate-100'
-                : 'text-slate-400 hover:text-blue-300 hover:bg-blue-950/40'
-            }`}
+            className={`p-2 rounded-full transition-colors cursor-pointer flex-shrink-0 ${isLightMode ? 'text-slate-500 hover:text-blue-600 hover:bg-slate-100' : 'text-slate-400 hover:text-blue-300 hover:bg-blue-950/40'}`}
             title="Pick & Open PDF / Document from Laptop"
           >
             <Paperclip className="w-4 h-4" />
@@ -464,11 +403,7 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
             type="button"
             onClick={onOpenWindowsApps}
             id="btn-windows-option"
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs transition-all cursor-pointer flex-shrink-0 ${
-              isLightMode
-                ? 'bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200'
-                : 'bg-blue-600/15 hover:bg-blue-600/25 text-blue-300 border border-blue-500/30 shadow-[0_0_12px_rgba(59,130,246,0.2)]'
-            }`}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs transition-all cursor-pointer flex-shrink-0 ${isLightMode ? 'bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200' : 'bg-blue-600/15 hover:bg-blue-600/25 text-blue-300 border border-blue-500/30 shadow-[0_0_12px_rgba(59,130,246,0.2)]'}`}
             title="⊞ Windows Option — Click to search and open any app on your laptop"
           >
             <WindowsLogo className="w-3.5 h-3.5" />
@@ -484,22 +419,8 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
               languagePreference === 'auto' ? 'hi' : languagePreference === 'hi' ? 'en' : 'auto';
             onChangeLanguage?.(nextLang);
           }}
-          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer flex-shrink-0 ${
-            languagePreference === 'hi'
-              ? 'bg-amber-500/15 border border-amber-500/40 text-amber-300'
-              : languagePreference === 'en'
-              ? 'bg-blue-500/15 border border-blue-500/40 text-blue-300'
-              : isLightMode
-              ? 'bg-slate-100 border border-slate-200 text-slate-700 hover:bg-slate-200'
-              : 'bg-[#0b1020] border border-blue-900/30 text-slate-300 hover:bg-[#101830] hover:text-blue-300'
-          }`}
-          title={`Language mode: ${
-            languagePreference === 'hi'
-              ? 'Hindi (हिन्दी / Hinglish)'
-              : languagePreference === 'en'
-              ? 'English'
-              : 'Auto (English & Hindi)'
-          } - Click to switch speech & reply language`}
+          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer flex-shrink-0 ${languagePreference === 'hi' ? 'bg-amber-500/15 border border-amber-500/40 text-amber-300' : languagePreference === 'en' ? 'bg-blue-500/15 border border-blue-500/40 text-blue-300' : isLightMode ? 'bg-slate-100 border border-slate-200 text-slate-700 hover:bg-slate-200' : 'bg-[#0b1020] border border-blue-900/30 text-slate-300 hover:bg-[#101830] hover:text-blue-300'}`}
+          title={`Language mode: ${languagePreference === 'hi' ? 'Hindi (हिन्दी / Hinglish)' : languagePreference === 'en' ? 'English' : 'Auto (English & Hindi)'} - Click to switch speech & reply language`}
         >
           <Globe className="w-3 h-3 flex-shrink-0" />
           <span className="font-mono text-[10px] tracking-wide uppercase">
@@ -518,28 +439,24 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
                 ? 'कृषा सोच रही है...'
                 : 'Krisha is thinking...'
               : isSpeaking
-              ? languagePreference === 'hi'
-                ? 'कृषा बोल रही है...'
-                : 'Krisha is speaking...'
-              : useMapsGrounding
-              ? 'Ask anything with Google Maps Grounding...'
-              : wakeWordEnabled
-              ? languagePreference === 'hi'
-                ? 'कहिए "Krisha" या यहाँ टाइप कीजिए...'
-                : 'Say "Krisha" or type here...'
-              : languagePreference === 'hi'
-              ? 'यहाँ हिन्दी या English में लिखिए...'
-              : 'Type in English, Hindi, or ask Krisha...'
+                ? languagePreference === 'hi'
+                  ? 'कृषा बोल रही है...'
+                  : 'Krisha is speaking...'
+                : useMapsGrounding
+                  ? 'Ask anything with Google Maps Grounding...'
+                  : wakeWordEnabled
+                    ? languagePreference === 'hi'
+                      ? 'कहिए "Krisha" या यहाँ टाइप कीजिए...'
+                      : 'Say "Krisha" or type here...'
+                    : languagePreference === 'hi'
+                      ? 'यहाँ हिन्दी या English में लिखिए...'
+                      : 'Type in English, Hindi, or ask Krisha...'
           }
           value={inputText}
           onChange={handleInputChange}
           disabled={isLoading}
           autoComplete="off"
-          className={`flex-1 bg-transparent px-2 sm:px-3 py-2 text-xs sm:text-sm focus:outline-none disabled:opacity-50 transition-colors ${
-            isLightMode
-              ? 'text-slate-800 placeholder-slate-400'
-              : 'text-slate-100 placeholder-slate-500'
-          }`}
+          className={`flex-1 bg-transparent px-2 sm:px-3 py-2 text-xs sm:text-sm focus:outline-none disabled:opacity-50 transition-colors ${isLightMode ? 'text-slate-800 placeholder-slate-400' : 'text-slate-100 placeholder-slate-500'}`}
         />
 
         {/* Action Buttons: Voice Mute Toggle & Send */}
@@ -549,18 +466,10 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
             type="button"
             onClick={onToggleVoice}
             id="btn-toggle-voice"
-            className={`p-2.5 rounded-full transition-colors cursor-pointer ${
-              isLightMode
-                ? 'bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-blue-600'
-                : 'bg-[#0b1020] hover:bg-[#101830] text-slate-400 hover:text-blue-300'
-            }`}
+            className={`p-2.5 rounded-full transition-colors cursor-pointer ${isLightMode ? 'bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-blue-600' : 'bg-[#0b1020] hover:bg-[#101830] text-slate-400 hover:text-blue-300'}`}
             title={voiceEnabled ? 'Voice output is enabled' : 'Voice output is muted'}
           >
-            {voiceEnabled ? (
-              <Volume2 className="w-4 h-4 text-blue-500" />
-            ) : (
-              <VolumeX className="w-4 h-4 text-slate-400" />
-            )}
+            {voiceEnabled ? <Volume2 className="w-4 h-4 text-blue-500" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
           </button>
 
           {/* Send Message Button */}
@@ -571,15 +480,10 @@ export const DirectChatInput: React.FC<DirectChatInputProps> = ({
             className="p-2.5 sm:p-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-30 disabled:hover:bg-blue-600 text-white rounded-full transition-all shadow-[0_0_15px_rgba(37,99,235,0.3)] cursor-pointer flex-shrink-0"
             title="Send message"
           >
-            {isLoading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
+            {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
           </button>
         </div>
       </form>
     </div>
   );
 };
-
