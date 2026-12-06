@@ -310,8 +310,9 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   // Mouse/cursor control (Phase 5): PowerShell backend via the local server,
   // gated by the 'mouse.control' permission (default-deny). Verification
   // flows through the same screen observer.
+  const mouseBackend = new PowerShellMouseBackend();
   const computerControl = new ComputerControlService({
-    backend: new PowerShellMouseBackend(),
+    backend: mouseBackend,
     observer: screenObserver,
     events: bus,
     permissions,
@@ -561,13 +562,55 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     scoped: scopedPermissions,
   });
 
+  // ---- Computer-use GOAL RUNNER (`computer.achieve`) ---------------------
+  // The Phase 7 `computer.use` orchestrator executes a scripted list of
+  // intents: it never verified the GOAL, and it could even report
+  // "completed" with nothing done. `computer.achieve` replaces it for
+  // multi-step screen work — it owns the loop (observe → decide → act →
+  // settle → verify) and stops only when an independent check confirms the
+  // goal, so a successful single click/type can never end the task.
+  //
+  // The driver is a thin adapter over the EXISTING mouse/keyboard/capture
+  // code: observe() is local (UI Automation + capture, no model), and the
+  // vision adapter makes ONE existing model call per step.
+  const computerAchieveDriver = createKrishaDriver({
+    mouse: computerControl,
+    keyboard: keyboardControl,
+    // Local capture only — the capture source never calls a model.
+    capture: async () => {
+      try {
+        return await captureSource.capture();
+      } catch {
+        return null; // no shared screen: the run continues on text alone
+      }
+    },
+    screenBounds: async () => {
+      try {
+        const b = await mouseBackend.getScreenBounds();
+        return { x: b.x, y: b.y, width: b.width, height: b.height };
+      } catch {
+        return null;
+      }
+    },
+  });
+  registry.registerAll(
+    createComputerAchieveTool({
+      driver: computerAchieveDriver,
+      visionCall: createKrishaVisionCall(),
+      // The emergency stop (Ctrl+Alt+X) aborts a running screen task at once:
+      // the local stop flag is polled between steps, and the server refuses
+      // the route while the stop is active (the driver turns that refusal
+      // into an abort, so she says she stopped instead of failing vaguely).
+      shouldStop: () => emergencyStop.isActive(),
+    })
+  );
+
   // Long-run autonomy (Phase 19): persistent bounded task sessions over the
   // existing core. Fully event-driven (checkpoints at step boundaries — never
   // a persistence loop); single-active-session concurrency; resume is NEVER
   // blind (checkpoint + lifecycle + duplicate-action + budget + emergency
   // stop revalidated first; Phase 18 re-checks every action at execution).
-  const longRun = new LongRunManager(core, bus, { audit: safetyAudit });
-  longRun.setEmergencyProbe(() => emergencyStop.isActive());
+  const longRun = new LongRunManager(core, bus, { audit: safetyAudit });  longRun.setEmergencyProbe(() => emergencyStop.isActive());
   registry.registerAll(createLongRunTools({
     manager: longRun,
     pollExecutor: async (toolName, input, ctx) =>
@@ -927,7 +970,7 @@ const FS_READ_TOOL_NAMES = new Set(['spreadsheet.read']);
 async function ensureInteractivePermissions(system: AgentSystem, text: string): Promise<void> {
   const needed = new Set<'screen.observation' | 'mouse.control' | 'keyboard.control' | 'filesystem.write' | 'filesystem.read'>();
   // A screen TASK is one closed-loop goal: even when the request splits into
-  // clauses ("open Notepad" + "type hello"), the planner turns it into a single
+  // clauses ("open Notepad" + "type hello"), the planner turns them into a single
   // computer.achieve step that observes, clicks and types. Grant exactly the
   // three interactive domains the explicit request needs (same doctrine as
   // screen observation: the explicit request IS the operator grant).
@@ -944,6 +987,15 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
     if (KEYBOARD_TOOL_NAMES.has(cls.toolName)) needed.add('keyboard.control');
     if (FS_WRITE_TOOL_NAMES.has(cls.toolName)) needed.add('filesystem.write');
     if (FS_READ_TOOL_NAMES.has(cls.toolName)) needed.add('filesystem.read');
+  }
+  // A compound screen task ("open Calculator and do 1+1") runs through the
+  // goal runner, which READS the screen to verify the result — so screen
+  // observation is part of the same operator grant (the explicit request IS
+  // the grant, session-scoped) as the mouse and keyboard control.
+  if (isScreenGoal(text)) {
+    needed.add('screen.observation');
+    needed.add('mouse.control');
+    needed.add('keyboard.control');
   }
   if (needed.size === 0) return;
   const permissions = system.permissions;
@@ -962,6 +1014,26 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
       grantedNow.push(p);
     }
   }
+  // Mirror only permissions that have been granted locally. Sensitive grants
+  // are mirrored after the operator confirms them, so the server-side session
+  // cannot bypass the confirmation gate. A mirror failure remains an honest
+  // tool failure when the server enforces the permission.
+  const mirrorPermissions = async (grants: string[]) => {
+    const mirrorable = grants.filter(
+      (p) => p === 'mouse.control' || p === 'keyboard.control' || p === 'screen.observation'
+    );
+    if (mirrorable.length === 0) return;
+    try {
+      await fetch('/api/permissions/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ grant: mirrorable }),
+      });
+    } catch {
+      // The protected tool reports an unreachable server or missing grant.
+    }
+  };
+  await mirrorPermissions(grantedNow);
 
   // Sensitive (high/critical-risk) domains need an explicit operator decision
   // before they are granted. Nothing proceeds without approval; a rejection
@@ -981,6 +1053,9 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
       permissions: toConfirm,
       risk: maxRisk as ToolRiskLevel,
       reason: `This action needs the ${toConfirm.join(', ')} permission(s) to run.`,
+    }).then(async (approved) => {
+      if (approved) await mirrorPermissions(toConfirm);
+      return approved;
     });
     if (confirmed) {
       for (const p of toConfirm) {

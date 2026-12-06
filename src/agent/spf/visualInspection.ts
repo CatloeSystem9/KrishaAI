@@ -123,6 +123,13 @@ const OCR_MAX_FRAMES = 16;
 
 const PS_BOOTSTRAP = `
 $ErrorActionPreference = 'Stop'
+# UTF-8 on the pipe: the default Windows PowerShell console encoding is the OEM
+# code page, which mangles any non-ASCII OCR text (and can even turn it into
+# control bytes). The host decodes this stream as UTF-8. No BOM: the protocol
+# is line based and the first byte of every line must be the line's own.
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$OutputEncoding = $script:Utf8NoBom
+[Console]::OutputEncoding = $script:Utf8NoBom
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -AssemblyName System.Drawing
 $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation' + [char]0x60 + '1' })[0]
@@ -194,6 +201,15 @@ function New-JpegParams {
   $p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]65)
   return @{ codec = $codec; params = $p }
 }
+function ConvertTo-SafeJson($obj) {
+  # Windows PowerShell 5.1 ConvertTo-Json does NOT escape control characters,
+  # so a single 0x07 (or any byte < 0x20) inside OCR text produces INVALID
+  # JSON. The host then rejects the whole result and the inspection fails
+  # closed for EVERY image that contains such a character. Strip them here:
+  # JSON forbids raw control bytes in strings anyway.
+  $json = $obj | ConvertTo-Json -Compress -Depth 6
+  return ($json -replace '[\x00-\x1F]', ' ')
+}
 Write-Output 'SPF_OCR_BOOT_OK'
 [Console]::Out.Flush()
 `;
@@ -249,7 +265,7 @@ try {
   if ($msg.Length -gt 160) { $msg = $msg.Substring(0, 160) }
   $out = @{ status = 'error'; message = $msg }
 }
-Write-Output ('OUT ' + ($out | ConvertTo-Json -Compress -Depth 6))
+Write-Output ('OUT ' + (ConvertTo-SafeJson $out))
 Write-Output ('REQDONE ' + $reqId)
 [Console]::Out.Flush()
 `;
@@ -296,7 +312,7 @@ try {
   if ($msg.Length -gt 160) { $msg = $msg.Substring(0, 160) }
   $out = @{ status = 'error'; message = $msg }
 }
-Write-Output ('OUT ' + ($out | ConvertTo-Json -Compress -Depth 6))
+Write-Output ('OUT ' + (ConvertTo-SafeJson $out))
 Write-Output ('REQDONE ' + $reqId)
 [Console]::Out.Flush()
 `;

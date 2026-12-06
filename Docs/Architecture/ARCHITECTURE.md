@@ -3090,3 +3090,116 @@ the last 500 E5 audit records (audit-replay provenance, staleness rules identica
 every other surface; the SPF-visual suite currently reports 3-5 failures in the server-OCR
 redaction path caused by concurrent user-owned vision WIP (not touched by Phase F).
 
+## 42. Reminders & Alarms — offline-first scheduling
+
+Krisha sets alarms from plain language ("remind me tomorrow at 7 AM to submit my
+homework"), keeps them across restarts, and rings at the right moment.
+
+```
+PARSER (pure, deterministic — no fs, no DOM, runs identically on both sides)
+  "remind me tomorrow at 7 AM to submit my homework"
+     -> { fireAt: <epoch ms>, timezone: "Asia/Kolkata", title: "submit my homework" }
+
+SERVER (owns the store AND the clock)
+  ReminderStore    .krisha/reminders.json — atomic write (temp + rename), repair-on-load
+  ReminderScheduler unref'd heartbeat (15 s) -> due -> enqueue -> InitiationQueue
+                    |                    (catch-up on boot, flagged `missed`)
+                    v
+              InitiationQueue (the EXISTING durable outbox)  -> SSE /api/initiation/stream
+                    |
+BROWSER (owns presentation and the alarm)
+  InitiationClient  kind === 'reminder'  ->  OS notification + chat message + voice
+  RemindersModal    list / edit / cancel / complete / delete
+```
+
+### Why the parser is deterministic
+
+Deciding *when* an alarm rings is exactly what a language model is worst at and
+what the user cannot afford to get wrong. The model may phrase the
+confirmation; it does not decide the time. The parser lives on the server and
+is the single source of truth for the instant, the zone and the recurrence.
+
+**Ambiguity is a clarification, never a guess.** "Remind me tomorrow" returns
+`{ clarification: "What time tomorrow?" }` and schedules NOTHING — it does not
+silently pick 09:00.
+
+### Why the initiation queue is reused
+
+The reminder scheduler does NOT build a parallel notification channel. A due
+reminder becomes an `InitiationRecord` (`source: 'reminder'`, `kind: 'reminder'`)
+on the **existing** durable `InitiationQueue`, and reaches the browser over the
+**existing** SSE stream. One delivery path, one retry story, one audit trail.
+
+`InitiationSource` gained `'reminder'`; `InitiationClient` exempts
+`kind === 'reminder'` from the autonomous-initiation eligibility rules
+(quiet hours, a busy user, the master switch) — **an alarm the user explicitly
+asked for must ring**. Ordinary missions keep every existing skip rule.
+
+### Time zones
+
+`reminderTime.ts` uses `Intl.DateTimeFormat` (the platform's own IANA data) —
+no offset table, no new dependency. A reminder stores an absolute `fireAt` AND
+the IANA zone it was resolved in. `zonedWallClockToInstant()` converts a wall
+clock to an instant (DST-safe: a skipped hour lands on the first valid instant,
+an ambiguous hour resolves to the first occurrence), so "07:00" stays "07:00"
+across a spring-forward or fall-back. Recurrences re-derive their next
+occurrence from the zone, so a daily 07:00 reminder stays at 07:00 all year.
+
+### Honesty rules in the lifecycle
+
+- A reminder is never silently dropped: `pending -> fired -> completed`, or
+  `cancelled`, explicitly. A failed delivery keeps the reminder PENDING with an
+  honest `lastError` and is retried.
+- A fire time that passed while the app was OFF is caught up on the next start
+  and flagged `missed` — the user is told it is late instead of the alarm
+  disappearing.
+- A recurring reminder schedules its next occurrence at the moment it fires.
+
+### Routes and tools
+
+| Surface | What it does |
+|---|---|
+| `GET /api/reminders` | Every reminder, pending first |
+| `POST /api/reminders` | Create from natural language (`text`) or structured fields |
+| `POST /api/reminders/parse` | Parse without storing |
+| `PATCH /api/reminders/:id` | Edit time / text / recurrence |
+| `POST /api/reminders/:id/cancel` | Cancel |
+| `POST /api/reminders/:id/complete` | Mark done |
+| `DELETE /api/reminders/:id` | Forget it |
+| `GET /api/reminders/status` | Stats, store path, scheduler state |
+| `reminder.create/list/cancel/complete/update` | Agent tools (Phase 18-gated, `memory.access`) |
+
+The browser routes a message to the reminder path with the cheap
+`looksLikeReminderRequest()` detector, then hands the user's own words to the
+server. A compound request goes through the agent loop, which plans a
+`reminder.create` step over the same server API (`classifyReminderIntent`).
+
+### Test isolation affordances
+
+`KRISHA_REMINDER_STORE` (store file), `KRISHA_REMINDER_HEARTBEAT_MS`
+(heartbeat) and `KRISHA_INITIATION_DIR` (initiation subsystem state) exist
+ONLY as test/CI affordances, like `KRISHA_PORT`: a spawned server never writes
+into the user's real `.krisha/` state.
+
+**Tests:** `scripts/test-reminders.ts` — 176 assertions, 0 failed: timezone maths
+(per-zone wall clock, spring-forward/fall-back, monthly clamping to the last
+valid day), the parser (headline example, relative offsets, times of day, days,
+dates, recurrence, zones, ambiguity -> clarification, the routing detector),
+the store (atomic write, repair-on-load, corrupt-file survival, restart
+survival), the scheduler (fire, recurring reschedule, honest delivery failure,
+missed-fire catch-up), the delivery path (queue -> client -> OS notification ->
+ack, and that an ordinary mission is still skipped while the user is busy),
+the agent tools + planner routing, and a LIVE spawned server end-to-end: HTTP
+routes, the alarm firing on its own with no browser open, the SSE push, the
+client turning that record into a real notification, the full lifecycle over
+HTTP, and pending reminders surviving a server RESTART.
+
+**Known limitations:** the OS notification is a web Notification — it needs the
+page alive and permission granted (the panel offers an "Enable" button); a
+reminder that fires while the browser is closed is queued durably and delivered
+the moment Krisha reconnects, but it cannot ring a native OS toast. The
+parser is English-only. A missed recurring fire produces ONE catch-up
+notification, not one per skipped day. The reminders panel is its own contract:
+the Initiation master switch does not suppress alarms.
+
+
