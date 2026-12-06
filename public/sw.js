@@ -2,28 +2,19 @@
  * Krisha Service Worker — Offline UI Shell Cache
  *
  * Strategy:
- *  - App shell (JS/CSS/HTML/fonts/model/globe textures) → Cache-first (served instantly offline)
- *  - API calls to /api/* → Network-only (fall through; never cached)
- *  - Everything else → Stale-while-revalidate
- *
- * ALL UI assets are same-origin now (fonts self-hosted in /fonts, globe
- * textures in /globe) — there is no remote-origin dependency left, so the UI
- * renders offline on the very first visit after caching, not just after a
- * prior online session.
+ *  - API calls (/api/*) and Vite dev modules (/src/*, /@*, /node_modules/*, *.ts/*.tsx) → Network-only (never intercepted)
+ *  - Navigation / HTML shell ('/', '/index.html') → Network-first with cache fallback
+ *  - Static shell assets (/assets/, /fonts/, /globe/, /model/, /manifest.webmanifest) → Cache-first
  *
  * Cache is versioned: bump CACHE_VERSION when deploying new builds so stale
  * assets are cleared automatically on the next SW activation.
  */
 
-const CACHE_VERSION = 'krisha-v3';
+const CACHE_VERSION = 'krisha-v4';
 const SHELL_CACHE  = `${CACHE_VERSION}-shell`;
 const FONT_CACHE   = `${CACHE_VERSION}-fonts`;
 
 // Assets that must be pre-cached for the UI to render offline.
-// Vite hashes file names, so we keep the top-level roots; dynamic assets
-// are added to the cache as they are fetched (see fetch handler below).
-// The Manrope files are listed explicitly so the UI font is available
-// offline on the very first visit, not only after a font request.
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -31,6 +22,21 @@ const PRECACHE_URLS = [
   '/fonts/Manrope-latin.woff2',
   '/fonts/Manrope-latin-ext.woff2',
 ];
+
+const DEV_BYPASS_PREFIXES = ['/api/', '/src/', '/node_modules/', '/@'];
+
+function shouldBypassCache(url) {
+  if (DEV_BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) {
+    return true;
+  }
+  if (url.searchParams.has('t') || url.searchParams.has('v') || url.searchParams.has('import')) {
+    return true;
+  }
+  if (/\.(ts|tsx|mts|jsx)$/.test(url.pathname)) {
+    return true;
+  }
+  return false;
+}
 
 // ─── Install ──────────────────────────────────────────────────────────────────
 self.addEventListener('install', (event) => {
@@ -59,20 +65,28 @@ self.addEventListener('activate', (event) => {
 // ─── Fetch ────────────────────────────────────────────────────────────────────
 self.addEventListener('fetch', (event) => {
   const { request } = event;
+  if (request.method !== 'GET') return;
+
   const url = new URL(request.url);
 
-  // 1. Never intercept API calls — let them fail naturally when offline.
-  if (url.pathname.startsWith('/api/')) return;
+  // 1. Never intercept API calls or Vite dev/source module requests.
+  if (url.origin === self.location.origin && shouldBypassCache(url)) {
+    return;
+  }
 
-  // 2. Same-origin assets (JS, CSS, fonts, globe textures, VRM model, etc.)
-  //    → cache-first. Fonts and textures are self-hosted, so the whole UI
-  //    shell is same-origin and renders with zero network.
+  // 2. HTML navigations stay network-first so new deployments/dev sessions never get stale entry HTML.
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+    event.respondWith(networkWithCacheFallback(request, SHELL_CACHE));
+    return;
+  }
+
+  // 3. Same-origin static assets (hashed /assets/, /fonts/, /globe/, /model/, etc.) → cache-first.
   if (url.origin === self.location.origin) {
     event.respondWith(cacheFirst(request, SHELL_CACHE));
     return;
   }
 
-  // 3. Everything else (there should be none left) → network with cache fallback.
+  // 4. Everything else → network with cache fallback.
   event.respondWith(networkWithCacheFallback(request, SHELL_CACHE));
 });
 
@@ -93,17 +107,6 @@ async function cacheFirst(request, cacheName) {
 }
 
 /**
- * Stale-while-revalidate: return cached copy instantly if available,
- * always fetch fresh in background.
- */
-async function staleWhileRevalidate(request, cacheName) {
-  const cache = await caches.open(cacheName);
-  const cached = await cache.match(request);
-  const networkPromise = fetchAndCache(request, cache).catch(() => cached);
-  return cached || networkPromise;
-}
-
-/**
  * Network-first with cache fallback for offline.
  */
 async function networkWithCacheFallback(request, cacheName) {
@@ -115,7 +118,6 @@ async function networkWithCacheFallback(request, cacheName) {
   } catch {
     const cached = await cache.match(request);
     if (cached) return cached;
-    // Return a minimal offline placeholder for navigation requests.
     if (request.mode === 'navigate') {
       const shell = await cache.match('/');
       if (shell) return shell;

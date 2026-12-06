@@ -893,7 +893,7 @@ export async function initializeVault(): Promise<{ created: boolean }> {
   const master = crypto.randomBytes(32);
   try {
     const blob = await dpapiProtect(master);
-    fs.mkdirSync(vaultDir!, { recursive: true });
+    fs.mkdirSync(vaultDir!, { recursive: true, mode: 0o700 });
     durableWrite(vaultFilePath(KEY_FILE), blob.toString('base64'));
     durableWrite(vaultFilePath(ACCOUNT_FILE), JSON.stringify({ schemaVersion: 1, sid, createdAt: nowFn() }));
 
@@ -960,11 +960,11 @@ async function doUnlockVault(): Promise<{ unlocked: boolean; alreadyUnlocked: bo
   try {
     currentSid = await dpapiCurrentSid();
   } catch (err) {
-    lerr('key_unwrap_failed', `Windows identity check failed: ${String((err as Error)?.message || err).slice(0, 120)}`);
+    lerr('key_unwrap_failed', `OS account identity check failed: ${String((err as Error)?.message || err).slice(0, 120)}`);
   }
   if (recordedSid !== currentSid) {
     appendLpvAudit({ kind: 'lpv_key_unwrap_denied', reason: 'account_mismatch' });
-    lerr('account_mismatch', 'the vault is bound to a different Windows account — unlock refused');
+    lerr('account_mismatch', 'the vault is bound to a different OS account — unlock refused');
   }
 
   // Unwrap the master key (exists in memory ONLY while unlocked).
@@ -1999,7 +1999,7 @@ export async function restoreFromBackup(): Promise<{ restored: boolean; generati
   } catch {
     lerr('vault_tampered', 'account binding unreadable — manual recovery required');
   }
-  if (recordedSid !== sid) lerr('account_mismatch', 'the vault is bound to a different Windows account — restore refused');
+  if (recordedSid !== sid) lerr('account_mismatch', 'the vault is bound to a different OS account — restore refused');
   let master: Buffer;
   try {
     master = await dpapiUnprotect(Buffer.from(keyRaw, 'base64'));

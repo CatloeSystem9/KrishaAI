@@ -25,6 +25,8 @@
   },
   "exclude": [
     "krisha-specialists/tests",
+    "scripts",
+    ".audit-tmp",
     "dist",
     "node_modules"
   ]

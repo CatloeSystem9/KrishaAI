@@ -239,9 +239,11 @@ export interface KrixAvatarProps {
   isThanked?: boolean;
   lookDirection?: 'different_directions' | 'left' | 'right' | 'up' | 'down' | 'around' | null;
   pointerPos?: { x: number; y: number };
+  onUnavailable?: (reason: string) => void;
 }
 
 const VRM_MODEL_PATH = '/model/Krix3.vrm';
+const VRM_FALLBACK_MODEL_PATH = '/model/Krix4.vrm';
 
 // ── The KrixAvatar 3D Component ────────────────────────────────────────────────
 export const KrixAvatar: React.FC<KrixAvatarProps> = ({
@@ -255,6 +257,7 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
   isThanked = false,
   lookDirection = null,
   pointerPos = { x: 0, y: 0 },
+  onUnavailable,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -262,7 +265,7 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const vrmRef = useRef<VRM | null>(null);
   const lookAtTargetRef = useRef<THREE.Object3D | null>(null);
-  const clockRef = useRef(new THREE.Clock());
+  const timerRef = useRef(new THREE.Timer());
   const rafRef = useRef<number>(0);
   const lipVolumeRef = useRef(0);
   const mountedRef = useRef(true);
@@ -292,6 +295,9 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
 
   const lookDirectionRef = useRef(lookDirection);
   useEffect(() => { lookDirectionRef.current = lookDirection; }, [lookDirection]);
+
+  const onUnavailableRef = useRef(onUnavailable);
+  useEffect(() => { onUnavailableRef.current = onUnavailable; }, [onUnavailable]);
 
   const isDancingRef = useRef(isDancing);
   useEffect(() => { isDancingRef.current = isDancing; }, [isDancing]);
@@ -442,7 +448,9 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
         powerPreference: 'default',
       });
     } catch {
-      setLoadError('WebGL is not available in this browser environment.');
+      const msg = 'WebGL is not available in this browser environment.';
+      setLoadError(msg);
+      onUnavailableRef.current?.(msg);
       return;
     }
     renderer.setSize(initialWidth, initialHeight);
@@ -475,60 +483,102 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
     scene.add(lookAtTarget);
     lookAtTargetRef.current = lookAtTarget;
 
-    // 6. Load VRM
+    // 6. Load VRM (preflight fetch validates status + binary header; falls back cleanly)
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
+    const abortCtrl = new AbortController();
 
-    loader.load(
-      VRM_MODEL_PATH,
-      (gltf) => {
-        if (!mountedRef.current) return;
-        const vrm = gltf.userData.vrm as VRM;
-        if (!vrm) {
-          setLoadError('Failed to parse VRM data from the model file.');
+    const failVrmLoad = (reason: string, err?: unknown) => {
+      if (!mountedRef.current || abortCtrl.signal.aborted) return;
+      if (err) console.error('[KrixAvatar] VRM load error:', err);
+      else console.warn('[KrixAvatar] VRM unavailable:', reason);
+      setLoadError(reason);
+      onUnavailableRef.current?.(reason);
+    };
+
+    const fetchValidVrmBuffer = async (url: string): Promise<ArrayBuffer | null> => {
+      try {
+        const res = await fetch(url, { signal: abortCtrl.signal });
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || contentType.includes('text/html')) {
+          return null;
+        }
+        const buffer = await res.arrayBuffer();
+        if (buffer.byteLength < 12) return null;
+        const header = new Uint8Array(buffer, 0, 4);
+        const isGlb = header[0] === 0x67 && header[1] === 0x6c && header[2] === 0x54 && header[3] === 0x46;
+        const isGltfJson = header[0] === 0x7b;
+        return isGlb || isGltfJson ? buffer : null;
+      } catch {
+        return null;
+      }
+    };
+
+    void (async () => {
+      try {
+        setLoadProgress(10);
+        let buffer = await fetchValidVrmBuffer(VRM_MODEL_PATH);
+        if (!buffer && !abortCtrl.signal.aborted) {
+          buffer = await fetchValidVrmBuffer(VRM_FALLBACK_MODEL_PATH);
+        }
+        if (!mountedRef.current || abortCtrl.signal.aborted) return;
+        if (!buffer) {
+          failVrmLoad('VRM model file is unavailable.');
           return;
         }
+        setLoadProgress(75);
+        loader.parse(
+          buffer,
+          '/model/',
+          (gltf) => {
+            if (!mountedRef.current || abortCtrl.signal.aborted) return;
+            const vrm = gltf.userData.vrm as VRM;
+            if (!vrm) {
+              failVrmLoad('Failed to parse VRM data from the model file.');
+              return;
+            }
 
-        // VRM 1.0 faces +Z directly facing our camera
-        VRMUtils.rotateVRM0(vrm);
-        vrm.scene.rotation.y = 0;
-        scene.add(vrm.scene);
-        vrmRef.current = vrm;
+            // VRM 1.0 faces +Z directly facing our camera
+            VRMUtils.rotateVRM0(vrm);
+            vrm.scene.rotation.y = 0;
+            scene.add(vrm.scene);
+            vrmRef.current = vrm;
 
-        if (vrm.lookAt) {
-          vrm.lookAt.target = lookAtTarget;
-          vrm.lookAt.autoUpdate = true;
-        }
+            if (vrm.lookAt) {
+              vrm.lookAt.target = lookAtTarget;
+              vrm.lookAt.autoUpdate = true;
+            }
 
-        // Set initial relaxed standing pose
-        const h = vrm.humanoid;
-        if (h) {
-          const lUA = h.getNormalizedBoneNode(VRMHumanBoneName.LeftUpperArm);
-          const rUA = h.getNormalizedBoneNode(VRMHumanBoneName.RightUpperArm);
-          const lLA = h.getNormalizedBoneNode(VRMHumanBoneName.LeftLowerArm);
-          const rLA = h.getNormalizedBoneNode(VRMHumanBoneName.RightLowerArm);
-          const lH  = h.getNormalizedBoneNode(VRMHumanBoneName.LeftHand);
-          const rH  = h.getNormalizedBoneNode(VRMHumanBoneName.RightHand);
-          if (lUA) lUA.rotation.set(0.08, -0.05, -1.25);
-          if (rUA) rUA.rotation.set(0.08, 0.05, 1.25);
-          if (lLA) lLA.rotation.set(0, -0.32, 0.05);
-          if (rLA) rLA.rotation.set(0, 0.32, -0.05);
-          if (lH)  lH.rotation.set(-0.05, 0, -0.05);
-          if (rH)  rH.rotation.set(-0.05, 0, 0.05);
-        }
+            // Set initial relaxed standing pose
+            const h = vrm.humanoid;
+            if (h) {
+              const lUA = h.getNormalizedBoneNode(VRMHumanBoneName.LeftUpperArm);
+              const rUA = h.getNormalizedBoneNode(VRMHumanBoneName.RightUpperArm);
+              const lLA = h.getNormalizedBoneNode(VRMHumanBoneName.LeftLowerArm);
+              const rLA = h.getNormalizedBoneNode(VRMHumanBoneName.RightLowerArm);
+              const lH  = h.getNormalizedBoneNode(VRMHumanBoneName.LeftHand);
+              const rH  = h.getNormalizedBoneNode(VRMHumanBoneName.RightHand);
+              if (lUA) lUA.rotation.set(0.08, -0.05, -1.25);
+              if (rUA) rUA.rotation.set(0.08, 0.05, 1.25);
+              if (lLA) lLA.rotation.set(0, -0.32, 0.05);
+              if (rLA) rLA.rotation.set(0, 0.32, -0.05);
+              if (lH)  lH.rotation.set(-0.05, 0, -0.05);
+              if (rH)  rH.rotation.set(-0.05, 0, 0.05);
+            }
 
-        setIsLoaded(true);
-      },
-      (event) => {
-        if (event.total > 0) {
-          setLoadProgress(Math.round((event.loaded / event.total) * 100));
-        }
-      },
-      (err) => {
-        console.error('[KrixAvatar] VRM load error:', err);
-        setLoadError(`Failed to load VRM model: ${(err as Error)?.message || 'Unknown error'}`);
+            setLoadProgress(100);
+            setIsLoaded(true);
+          },
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : 'Invalid VRM model data';
+            failVrmLoad(`Failed to load VRM model: ${msg}`, err);
+          }
+        );
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        failVrmLoad(`Failed to load VRM model: ${(err as Error)?.message || 'Unknown error'}`, err);
       }
-    );
+    })();
 
     // 7. Responsive resize
     const resizeObserver = new ResizeObserver((entries) => {
@@ -1140,11 +1190,12 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
     const IDLE_SHOULDER = new THREE.Euler(0, 0, 0);
     const fingerRest = FINGER_REST();
 
-    const animate = () => {
+    const animate = (timestamp?: number) => {
       rafRef.current = requestAnimationFrame(animate);
       // Clamp delta so a throttled/background tab waking up cannot advance an
-      // emote's clock by seconds in a single frame (prevents snap/expiry jumps).
-      const delta = Math.min(clockRef.current.getDelta(), 0.1);
+      // emote's timer by seconds in a single frame (prevents snap/expiry jumps).
+      timerRef.current.update(timestamp);
+      const delta = Math.min(timerRef.current.getDelta(), 0.1);
       const vrm = vrmRef.current;
       if (!vrm) {
         renderer.render(scene, camera);
@@ -1571,12 +1622,15 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
       renderer.render(scene, camera);
     };
 
-    clockRef.current.start();
+    timerRef.current.connect(document);
+    timerRef.current.reset();
     animate();
 
     return () => {
       mountedRef.current = false;
+      abortCtrl.abort();
       cancelAnimationFrame(rafRef.current);
+      timerRef.current.dispose();
       resizeObserver.disconnect();
 
       if (vrmRef.current) {

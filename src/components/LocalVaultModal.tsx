@@ -455,7 +455,7 @@ export const LocalVaultModal: React.FC<LocalVaultModalProps> = ({ isOpen, onClos
             {state === 'UNINITIALIZED' && (
               <div className="flex items-center justify-between gap-3">
                 <span className="text-[11px] text-blue-300/80">
-                  No vault yet. Create one to store credentials encrypted (DPAPI + AES-256-GCM), locked after every restart.
+                  No vault yet. Create one to store credentials encrypted (OS-protected key + AES-256-GCM), locked after every restart.
                 </span>
                 <button
                   onClick={() => void handleCreate()}
@@ -633,7 +633,7 @@ export const LocalVaultModal: React.FC<LocalVaultModalProps> = ({ isOpen, onClos
                             {fUrl ? `, for ${fUrl}` : ''}).
                           </div>
                           <div className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                            Why: so Krisha can fill this login for you locally on request. The secret is encrypted with AES-256-GCM under a DPAPI-protected key,
+                            Why: so Krisha can fill this login for you locally on request. The secret is encrypted with AES-256-GCM under an OS-protected key,
                             stays on this PC, is never sent to cloud AI, and is hidden even in this panel. OTPs, CVVs and temporary codes can never be stored.
                           </div>
                         </div>

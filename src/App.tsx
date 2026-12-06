@@ -108,6 +108,7 @@ import { LocalFilesModal } from './components/LocalFilesModal';
 import { AppsModal } from './components/AppsModal';
 import { DirectChatInput } from './components/DirectChatInput';
 import { WindowsLogo } from './components/WindowsLogo';
+import { ConversationStream } from './components/ConversationStream';
 import { ActivityStream } from './components/ActivityStream';
 import { createActivityFeed, attachActivityFeedToSystem, type ActivityFeed, type ActivityEntry } from './utils/activityFeed';
 import { RollbackApprovalCard } from './components/RollbackApprovalCard';
@@ -189,13 +190,14 @@ export default function App() {
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [useMapsGrounding, setUseMapsGrounding] = useState(false);
   const [isDancing, setIsDancing] = useState(false);
   const [isGreeting, setIsGreeting] = useState(false);
   const [isThanked, setIsThanked] = useState(false);
   const [lookDirection, setLookDirection] = useState<'different_directions' | 'left' | 'right' | 'up' | 'down' | 'around' | null>(null);
   const [lastSpokenText, setLastSpokenText] = useState<string>('It feels different when we\'re together...');
   const [forcedPose, setForcedPose] = useState<VideoAnimationPose | null>(null);
+  const [useFallback2DAvatar, setUseFallback2DAvatar] = useState(false);
+  const [isConversationCollapsed, setIsConversationCollapsed] = useState(false);
   const [activeWebAction, setActiveWebAction] = useState<WebAction | null>(null);
   const [activeFileAction, setActiveFileAction] = useState<LocalFileAction | null>(null);
   const [activeAppAction, setActiveAppAction] = useState<LaptopAppAction | null>(null);
@@ -1844,11 +1846,21 @@ export default function App() {
       // If client is currently offline, fulfill app instruction immediately offline
       const isClientOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (isClientOffline) {
-        const offlineReplyData = generateOfflineAppResponse(appCmd, settings.userName, settings.languagePreference);
+        const offlineReplyData = generateOfflineAppResponse(
+          {
+            ...appCmd,
+            confidence: appCmd.confidence ?? 0.9,
+            detectedLanguage: appCmd.detectedLanguage ?? 'en',
+            originalText: text,
+          },
+          settings.userName,
+          settings.languagePreference
+        );
+        const normalizedExpr = normalizeExpression(offlineReplyData.expression);
         // Local copy — the shared `userEmotion` below is not in scope yet here.
         const userEmotionLocal = analyzeSentimentAndKeywords(text);
         setLastSpokenText(offlineReplyData.reply);
-        setExpression(offlineReplyData.expression as any);
+        setExpression(normalizedExpr);
         setEmotionData(offlineReplyData.emotionData as any);
 
         const botMsg: Message = {
@@ -1856,7 +1868,7 @@ export default function App() {
           role: 'model',
           content: offlineReplyData.reply,
           timestamp: Date.now(),
-          expression: offlineReplyData.expression,
+          expression: normalizedExpr,
           emotionData: offlineReplyData.emotionData as any,
           appAction: detectedAppAction || undefined,
         };
@@ -2669,7 +2681,17 @@ export default function App() {
           appCmd.app ? `Launched ${appCmd.app.name} offline.` : 'App action processed offline.',
           'success'
         );
-        const offlineReplyData = generateOfflineAppResponse(appCmd, settings.userName, settings.languagePreference);
+        const offlineReplyData = generateOfflineAppResponse(
+          {
+            ...appCmd,
+            confidence: appCmd.confidence ?? 0.9,
+            detectedLanguage: appCmd.detectedLanguage ?? 'en',
+            originalText: text,
+          },
+          settings.userName,
+          settings.languagePreference
+        );
+        const normalizedExpr = normalizeExpression(offlineReplyData.expression);
         const fallbackReply = offlineReplyData.reply;
         const fallbackEmotion = offlineReplyData.emotionData;
 
@@ -2678,7 +2700,7 @@ export default function App() {
           role: 'model',
           content: fallbackReply,
           timestamp: Date.now(),
-          expression: offlineReplyData.expression,
+          expression: normalizedExpr,
           emotionData: fallbackEmotion as any,
           appAction: detectedAppAction || undefined,
         };
@@ -2696,7 +2718,7 @@ export default function App() {
 
         setConversations(finalConversations);
         saveStoredConversations(finalConversations);
-        setExpression(offlineReplyData.expression as any);
+        setExpression(normalizedExpr);
         setEmotionData(fallbackEmotion as any);
         setLastSpokenText(fallbackReply);
 
@@ -3051,19 +3073,29 @@ export default function App() {
           </div>
         </div>
 
-        {/* Action Transparency: the live activity stream sits in the gap BETWEEN the
-            KRISHA name block (top left) and the 3D avatar (right) — it is never
-            centred over the model, and it never covers the name or the stop
-            button. On wide screens it slides right, into that gap; on narrow
-            ones it drops below the name block. */}
-        <div className="absolute top-[11.5rem] sm:top-[12.5rem] left-6 sm:left-12 xl:left-[21rem] z-20 w-[calc(100%-3rem)] sm:w-[300px] md:w-[340px] xl:w-[380px] max-w-[42vw] pointer-events-none">
-          <ActivityStream
-            entries={activityEntries.length ? activityEntries : ([{ id: -1, text: 'Opening Calculator…', kind: 'running', at: Date.now(), sticky: true }, { id: -2, text: 'Verified the display shows 2', kind: 'success', at: Date.now() }] as any)}
-            history={activityArchive}
-            onDismiss={(id) => activityFeedRef.current?.dismiss(id)}
-            isLightMode={isWhiteBackground}
-          />
-        </div>
+        {/* Inline Conversation Thread — positioned side-by-side next to Krisha's header in the blank space left of the model */}
+        {(() => {
+          const latestModelMessage = [...messages].reverse().find((m) => m.role === 'model');
+          const transientSpokenText =
+            lastSpokenText &&
+            lastSpokenText !== latestModelMessage?.content &&
+            !(messages.length > 0 && lastSpokenText === "It feels different when we're together...")
+              ? lastSpokenText
+              : null;
+          return (
+            <div className="absolute top-[10.5rem] sm:top-10 left-6 sm:left-[285px] md:left-[315px] bottom-[155px] z-20 w-[calc(100%-3rem)] sm:w-[320px] md:w-[360px] flex flex-col pointer-events-none">
+              <ConversationStream
+                messages={messages}
+                isLoading={isLoading}
+                isCollapsed={isConversationCollapsed}
+                onToggleCollapse={() => setIsConversationCollapsed((prev) => !prev)}
+                onReplayVoice={handleReplayVoice}
+                isLightMode={isWhiteBackground}
+                transientSpokenText={transientSpokenText}
+              />
+            </div>
+          );
+        })()}
 
         {/* White Mode Exit / Stop Pill when dancing or looking */}
         {isWhiteBackground && (
@@ -3101,9 +3133,9 @@ export default function App() {
           </div>
         )}
 
-        {/* Central Avatar Area — Krix 3D VRM + 2D Fallback */}
+        {/* Central Avatar Area — Krix 3D VRM + 2D Fallback (slightly nudged right for wider conversation column) */}
         <div
-          className={`flex-1 flex items-center justify-center sm:justify-end sm:pr-8 md:pr-16 lg:pr-24 xl:pr-28 relative px-4 pt-10 sm:pt-4 overflow-hidden transition-colors duration-700 ${
+          className={`flex-1 flex items-center justify-center sm:justify-end sm:pr-2 md:pr-4 lg:pr-8 xl:pr-10 relative px-4 pt-10 sm:pt-4 overflow-hidden transition-colors duration-700 ${
             isWhiteBackground ? 'bg-white' : 'bg-[#02030f]'
           }`}
           style={{ backgroundColor: isWhiteBackground ? undefined : '#02030f' }}
@@ -3129,104 +3161,65 @@ export default function App() {
             }}
             className="relative z-10 w-full max-w-[520px] h-[620px] flex flex-col items-center justify-end cursor-grab active:cursor-grabbing"
           >
-            {/* Spoken / Dialogue Speech Bubble on Krix's right-hand side (viewer's left) */}
-            {lastSpokenText && (
-              <motion.div
-                key={lastSpokenText}
-                initial={{ opacity: 0, x: -12, scale: 0.95 }}
-                animate={{ opacity: 1, x: 0, scale: 1 }}
-                transition={{ duration: 0.35 }}
-                className={`absolute top-6 sm:top-10 md:top-12 left-2 sm:left-auto sm:right-[56%] md:right-[60%] lg:right-[64%] z-30 px-3.5 py-2.5 sm:px-4 sm:py-3 max-w-[210px] sm:max-w-[280px] md:max-w-[320px] rounded-2xl backdrop-blur-md flex flex-col items-start gap-1.5 pointer-events-auto transition-all duration-500 ${
-                  isWhiteBackground
-                    ? 'bg-white/95 border border-slate-200/90 shadow-[0_12px_32px_rgba(0,0,0,0.12)]'
-                    : 'bg-[#0b1022]/90 border border-blue-500/30 shadow-[0_8px_32px_rgba(0,0,0,0.8)]'
-                }`}
-              >
-                <p
-                  className={`text-xs font-normal italic leading-relaxed text-left transition-colors ${
-                    isWhiteBackground ? 'text-slate-800' : 'text-blue-100'
-                  }`}
-                >
-                  "{lastSpokenText}"
-                </p>
-                <div className="flex items-center gap-3 mt-0.5">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleReplayVoice(lastSpokenText);
-                    }}
-                    className={`flex items-center gap-1 text-[10px] transition-colors cursor-pointer ${
-                      isWhiteBackground
-                        ? 'text-blue-600 hover:text-blue-800'
-                        : 'text-blue-400/80 hover:text-blue-200'
-                    }`}
-                    title="Listen to voice"
-                  >
-                    <Volume2 className="w-3 h-3" />
-                    <span>Replay Voice</span>
-                  </button>
-
-                  {activeWebAction && (
-                    <a
-                      href={activeWebAction.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => e.stopPropagation()}
-                      className={`flex items-center gap-1 text-[10px] font-medium transition-colors ${
-                        isWhiteBackground
-                          ? 'text-indigo-600 hover:text-indigo-800'
-                          : 'text-cyan-400 hover:text-cyan-200'
-                      }`}
-                      title={`Open ${activeWebAction.siteName}`}
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>{activeWebAction.siteName}</span>
-                    </a>
-                  )}
-                </div>
-                {/* Speech Bubble Pointer Arrow pointing towards Krix (to the right) */}
-                <div
-                  className={`absolute top-5 -right-1.5 w-3 h-3 rotate-45 transition-colors hidden sm:block ${
-                    isWhiteBackground
-                      ? 'bg-white border-r border-t border-slate-200/90'
-                      : 'bg-[#0b1022] border-r border-t border-blue-500/30'
-                  }`}
+            {/* ★ Krix 3D VRM Avatar — primary display with automatic 2D/video fallback */}
+            <div className="absolute inset-0 z-10 flex items-end justify-center">
+              {useFallback2DAvatar ? (
+                <KrishaAvatar
+                  expression={expression}
+                  emotionData={emotionData}
+                  isSpeaking={isSpeaking}
+                  isListening={isLoading}
+                  isDancing={isDancing}
+                  isGreeting={isGreeting}
+                  isThanked={isThanked}
+                  lookDirection={lookDirection}
+                  pointerPos={pointerPos}
+                  forcedPose={forcedPose}
+                  onPoseChange={(pose) => setForcedPose(pose)}
+                  onReact={handleAvatarReaction}
+                  onGreetingComplete={() => {
+                    setIsGreeting(false);
+                    setForcedPose(null);
+                  }}
+                  onThankComplete={() => setIsThanked(false)}
                 />
-              </motion.div>
-            )}
-
-            {/* ★ Krix 3D VRM Avatar — primary display */}
-            <div className="absolute inset-0 z-10">
-              <KrixAvatar
-                expression={expression}
-                emotionData={emotionData}
-                isSpeaking={isSpeaking}
-                isListening={isLoading}
-                isVoiceListening={wakeWordStatus === 'listening' || wakeWordStatus === 'detected'}
-                isDancing={isDancing}
-                isGreeting={isGreeting}
-                isThanked={isThanked}
-                lookDirection={lookDirection}
-                pointerPos={pointerPos}
-              />
+              ) : (
+                <KrixAvatar
+                  expression={expression}
+                  emotionData={emotionData}
+                  isSpeaking={isSpeaking}
+                  isListening={isLoading}
+                  isVoiceListening={wakeWordStatus === 'listening' || wakeWordStatus === 'detected'}
+                  isDancing={isDancing}
+                  isGreeting={isGreeting}
+                  isThanked={isThanked}
+                  lookDirection={lookDirection}
+                  pointerPos={pointerPos}
+                  onUnavailable={() => setUseFallback2DAvatar(true)}
+                />
+              )}
             </div>
 
-            {/* Interactive touch hotspots (calibrated for full-body avatar) */}
-            <div
-              onClick={() => handleAvatarReaction('head')}
-              title="Pat Krix's head ✨"
-              className="absolute top-[10%] left-1/2 -translate-x-1/2 w-32 h-24 cursor-pointer z-30 rounded-full hover:bg-cyan-400/10 transition-colors"
-            />
-            <div
-              onClick={() => handleAvatarReaction('heart')}
-              title="Touch Krix's heart 💖"
-              className="absolute top-[28%] left-1/2 -translate-x-1/2 w-28 h-20 cursor-pointer z-30 rounded-full hover:bg-rose-400/10 transition-colors"
-            />
-            <div
-              onClick={() => handleAvatarReaction('wave')}
-              title="Greet Krix 👋"
-              className="absolute top-[44%] left-1/2 -translate-x-1/2 w-44 h-44 cursor-pointer z-30 rounded-3xl hover:bg-blue-400/10 transition-colors"
-            />
+            {/* Interactive touch hotspots (for 3D VRM avatar; 2D fallback includes its own) */}
+            {!useFallback2DAvatar && (
+              <>
+                <div
+                  onClick={() => handleAvatarReaction('head')}
+                  title="Pat Krix's head ✨"
+                  className="absolute top-[10%] left-1/2 -translate-x-1/2 w-32 h-24 cursor-pointer z-30 rounded-full hover:bg-cyan-400/10 transition-colors"
+                />
+                <div
+                  onClick={() => handleAvatarReaction('heart')}
+                  title="Touch Krix's heart 💖"
+                  className="absolute top-[28%] left-1/2 -translate-x-1/2 w-28 h-20 cursor-pointer z-30 rounded-full hover:bg-rose-400/10 transition-colors"
+                />
+                <div
+                  onClick={() => handleAvatarReaction('wave')}
+                  title="Greet Krix 👋"
+                  className="absolute top-[44%] left-1/2 -translate-x-1/2 w-44 h-44 cursor-pointer z-30 rounded-3xl hover:bg-blue-400/10 transition-colors"
+                />
+              </>
+            )}
           </motion.div>
         </div>
 
@@ -3313,53 +3306,16 @@ export default function App() {
             </div>
           )}
 
-          {/* Quick Action Pills Row */}
-          <div className="mb-3 flex flex-wrap items-center gap-2 justify-center w-full max-w-2xl px-4 sm:px-6">
-            <button
-              type="button"
-              onClick={() => setUseMapsGrounding(!useMapsGrounding)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${useMapsGrounding ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]' : 'bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/10'}`}
-              title="Toggle Google Maps Grounding"
-            >
-              <MapPin className={`w-3 h-3 ${useMapsGrounding ? 'text-emerald-400' : 'text-slate-400'}`} />
-              <span>Maps Grounding: {useMapsGrounding ? 'ON' : 'Auto'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveModal('transcribe')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md bg-blue-950/30 border-blue-900/40 text-slate-400 hover:text-blue-300 hover:bg-blue-900/40"
-              title="Open Audio Transcription Studio"
-            >
-              <AudioLines className="w-3 h-3 text-blue-400" />
-              <span>Transcribe Audio</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleReadScreen()}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md bg-cyan-950/40 border-cyan-500/30 text-cyan-300 hover:text-cyan-100 hover:bg-cyan-900/40 shadow-[0_0_12px_rgba(6,182,212,0.15)]"
-              title="Read and see your screen"
-            >
-              <Eye className="w-3 h-3 text-cyan-400" />
-              <span>Read Screen</span>
-            </button>
-            {(() => {
-              const camActive = cameraStatus === 'active' || cameraStatus === 'starting';
-              return (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleCamera()}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium transition-all cursor-pointer border backdrop-blur-md ${camActive ? 'bg-rose-950/50 border-rose-500/50 text-rose-200 hover:bg-rose-900/50' : 'bg-violet-950/40 border-violet-500/30 text-violet-300 hover:text-violet-100 hover:bg-violet-900/40 shadow-[0_0_12px_rgba(139,92,246,0.15)]'}`}
-                  title={camActive ? 'Stop camera' : 'Start camera vision'}
-                >
-                  <Camera className="w-3 h-3 text-violet-400" />
-                  <span>{camActive ? 'Stop Camera' : 'Camera'}</span>
-                </button>
-              );
-            })()}
-          </div>
-
-          {/* Compact Input Form — Chrome-style */}
+          {/* Compact Input Form — Chrome-style (renders Quick Action Pills & aboveInput ActivityStream) */}
           <DirectChatInput
+            aboveInput={
+              <ActivityStream
+                entries={activityEntries}
+                history={activityArchive}
+                onDismiss={(id) => activityFeedRef.current?.dismiss(id)}
+                isLightMode={isWhiteBackground}
+              />
+            }
             onSendMessage={handleSendMessage}
             onTypingChange={handleTypingReaction}
             onOpenPdfOrFile={() => {
@@ -3444,48 +3400,6 @@ export default function App() {
               }
             }}
             isLightMode={isWhiteBackground}
-          />
-          <DirectChatInput
-            onSendMessage={handleSendMessage}
-            onTypingChange={handleTypingReaction}
-            onOpenPdfOrFile={() => {
-              setActiveModal('files');
-              setInitialFolderFilter('ALL');
-            }}
-            onOpenTranscribeModal={() => setActiveModal('transcribe')}
-            onOpenWindowsApps={() => {
-              setActiveModal('apps');
-              setInitialAppSearch('');
-            }}
-            onReadScreen={() => handleReadScreen()}
-            onToggleCamera={() => void handleToggleCamera()}
-            cameraActive={cameraStatus === 'active' || cameraStatus === 'starting'}
-            isLoading={isLoading}
-            isSpeaking={isSpeaking}
-            isLightMode={isWhiteBackground}
-            voiceEnabled={settings.voiceEnabled}
-            onToggleVoice={() =>
-              handleSaveSettings({ ...settings, voiceEnabled: !settings.voiceEnabled })
-            }
-            wakeWordEnabled={settings.wakeWordEnabled !== false}
-            onToggleWakeWord={() =>
-              handleSaveSettings({
-                ...settings,
-                wakeWordEnabled: !(settings.wakeWordEnabled !== false),
-              })
-            }
-            wakeWordStatus={wakeWordStatus}
-            wakeWordDetected={wakeWordDetectedAlert}
-            liveTranscript={liveTranscript}
-            voiceSessionLabel={voiceSessionLabel}
-            voiceSessionActive={voiceSession.active}
-            languagePreference={settings.languagePreference || 'auto'}
-            onChangeLanguage={(newLang) =>
-              handleSaveSettings({
-                ...settings,
-                languagePreference: newLang,
-              })
-            }
           />
         </div>
 

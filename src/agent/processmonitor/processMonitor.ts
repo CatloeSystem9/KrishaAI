@@ -144,6 +144,20 @@ class PowerShellTransport implements MonitorTransport {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    let closedEmitted = false;
+    const emitClose = (hadError: boolean) => {
+      if (closedEmitted) return;
+      closedEmitted = true;
+      const cb = this.closeCb;
+      this.proc = null;
+      if (cb) cb(hadError);
+    };
+    this.proc.on('error', () => {
+      emitClose(true);
+    });
+    this.proc.stdin?.on('error', () => {
+      /* ignore EPIPE when spawn fails */
+    });
     this.proc.stdout!.on('data', (d: Buffer) => {
       this.buffer += String(d);
       let idx: number;
@@ -159,16 +173,17 @@ class PowerShellTransport implements MonitorTransport {
       /* stderr noise ignored */
     });
     this.proc.on('close', (code) => {
-      const hadError = code !== 0 && !this.closedByUs;
-      const cb = this.closeCb;
-      this.proc = null;
-      if (cb) cb(hadError);
+      emitClose(code !== 0 && !this.closedByUs);
     });
     // NOTE: stdin must stay OPEN — ending it makes the -Command - host hit
     // EOF and exit immediately after the bootstrap, before any event can be
     // observed. The worker lives until killed or until its parent-liveness
     // probe fires.
-    this.proc.stdin!.write(script + '\n');
+    try {
+      this.proc.stdin?.write(script + '\n');
+    } catch {
+      /* transport failed on spawn */
+    }
   }
 
   onLine(cb: (line: string) => void): void {
@@ -387,6 +402,10 @@ export class ProcessMonitor {
   // ------------------------------------------------------------ arming
 
   private async arm(initial: boolean): Promise<void> {
+    if (!this.options.transportFactory && process.platform !== 'win32') {
+      this.setHealth('FAILED', 'process monitor requires Windows (win32)');
+      return;
+    }
     this.lifecycle += 1;
     const myLifecycle = this.lifecycle;
     this.setHealth(initial ? 'STARTING' : 'DEGRADED', initial ? undefined : 're-arming worker');
@@ -516,6 +535,7 @@ export class ProcessMonitor {
 
   private defaultSnapshotFn(): () => Promise<Array<{ name: string; pid: number; ppid: number; path?: string; sid?: number }>> {
     return async () => {
+      if (process.platform !== 'win32') return [];
       const { execFile } = await import('node:child_process');
       const { promisify } = await import('node:util');
       const run = promisify(execFile);

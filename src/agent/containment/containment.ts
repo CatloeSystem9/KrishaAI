@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Threat Containment (Phase D.3) — safe, verified termination of the EXACT
  * process instance that was classified and approved.
  *
@@ -244,6 +244,7 @@ class PinWorkerSession {
       }
     });
     proc.stderr!.on('data', () => { /* stderr noise ignored */ });
+    proc.stdin?.on('error', () => { /* ignore EPIPE when worker fails to spawn */ });
     proc.on('error', (err) => this.failAll(new PinUnavailableError('INFRASTRUCTURE', undefined, `pin worker error: ${err.message}`)));
     proc.on('close', () => {
       this.closed = true;

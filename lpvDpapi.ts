@@ -35,10 +35,18 @@
  *     it); callers pass Buffers and zero what they own.
  */
 import { spawn as _spawn } from "child_process";
+import crypto from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { getStorageInfo } from "./serverSafety";
 
 const DPAPI_PS_TIMEOUT_MS = 20_000;
 const DPAPI_QUEUE_LIMIT = 8;
 const WORKER_STDIN_LIMIT = 64 * 1024; // payloads here are tiny (32-byte keys); hard cap anyway
+const POSIX_WRAP_MAGIC = Buffer.from("LPVPX1", "ascii");
+const POSIX_SEAL_FILE = ".lpv-os-seal";
+const POSIX_HKDF_INFO = Buffer.from("krisha-lpv-posix-wrap-v1", "utf8");
 
 const DPAPI_PRELUDE =
   `if (-not ([System.Management.Automation.PSTypeName]'L.DP').Type) { Add-Type -AssemblyName System.Security }; `;
@@ -122,6 +130,18 @@ class LpvDpapiWorker {
     this.proc = _spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+    });
+    this.proc.on("error", (err) => {
+      this.proc = null;
+      if (this.pending) {
+        clearTimeout(this.pending.timer);
+        const p = this.pending;
+        this.pending = null;
+        p.reject(new Error(`DPAPI worker error: ${String((err as Error)?.message || err)}`));
+      }
+    });
+    this.proc.stdin?.on("error", () => {
+      /* ignore EPIPE when worker exits before stdin write finishes */
     });
     this.proc.stdout!.on("data", (d: Buffer) => this.onData(String(d)));
     this.proc.stderr!.on("data", () => {
@@ -245,7 +265,166 @@ async function runDpapiOneShot(op: "identity" | "protect" | "unprotect", b64?: s
   });
 }
 
+function readPosixMachineId(): string {
+  for (const candidate of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+    try {
+      const raw = fs.readFileSync(candidate, "utf8").trim();
+      if (raw.length > 0) return raw;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return os.hostname() || "local-host";
+}
+
+function posixBindingId(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const gid = typeof process.getgid === "function" ? process.getgid() : 0;
+  let username = "user";
+  try {
+    username = os.userInfo().username || "user";
+  } catch {
+    username = process.env.USER || "user";
+  }
+  const machineHash = crypto
+    .createHash("sha256")
+    .update(readPosixMachineId(), "utf8")
+    .digest("hex")
+    .slice(0, 16);
+  return `posix:${uid}:${gid}:${username}:${machineHash}`;
+}
+
+function resolvePosixSealPath(): string {
+  const store = getStorageInfo();
+  if (!store.root || store.protection === "unavailable") {
+    throw new Error("protected_storage_unavailable");
+  }
+  const baseDir = path.resolve(store.root);
+  const sealPath = path.resolve(baseDir, POSIX_SEAL_FILE);
+  if (!sealPath.startsWith(baseDir + path.sep)) {
+    throw new Error("invalid_seal_path");
+  }
+  return sealPath;
+}
+
+function readOrCreatePosixSealKey(createIfMissing: boolean): Buffer {
+  const sealPath = resolvePosixSealPath();
+  if (fs.existsSync(sealPath)) {
+    const raw = fs.readFileSync(sealPath);
+    if (raw.length !== 32) {
+      raw.fill(0);
+      throw new Error("os_seal_corrupted");
+    }
+    try {
+      fs.chmodSync(sealPath, 0o600);
+    } catch {
+      /* best effort */
+    }
+    return raw;
+  }
+  if (!createIfMissing) {
+    throw new Error("os_seal_missing");
+  }
+  const baseDir = path.dirname(sealPath);
+  fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  const generated = crypto.randomBytes(32);
+  try {
+    const fd = fs.openSync(sealPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    try {
+      fs.writeSync(fd, generated, 0, generated.length, 0);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return generated;
+  } catch (err) {
+    generated.fill(0);
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      const existing = fs.readFileSync(sealPath);
+      if (existing.length !== 32) {
+        existing.fill(0);
+        throw new Error("os_seal_corrupted");
+      }
+      return existing;
+    }
+    throw err;
+  }
+}
+
+function derivePosixKek(sealKey: Buffer, sid: string): Buffer {
+  return Buffer.from(crypto.hkdfSync("sha256", sealKey, Buffer.from(sid, "utf8"), POSIX_HKDF_INFO, 32));
+}
+
+function posixProtect(b64: string | undefined): DpapiResult {
+  if (!b64) return { ok: false, error: "missing_payload" };
+  const sid = posixBindingId();
+  const plain = Buffer.from(b64, "base64");
+  const sealKey = readOrCreatePosixSealKey(true);
+  const kek = derivePosixKek(sealKey, sid);
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", kek, iv);
+    cipher.setAAD(Buffer.from(sid, "utf8"));
+    const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const packed = Buffer.concat([POSIX_WRAP_MAGIC, iv, tag, ct]);
+    return { ok: true, value: packed.toString("base64") };
+  } finally {
+    plain.fill(0);
+    sealKey.fill(0);
+    kek.fill(0);
+  }
+}
+
+function posixUnprotect(b64: string | undefined): DpapiResult {
+  if (!b64) return { ok: false, error: "missing_payload" };
+  const blob = Buffer.from(b64, "base64");
+  const minLen = POSIX_WRAP_MAGIC.length + 12 + 16 + 1;
+  if (blob.length < minLen || !blob.subarray(0, POSIX_WRAP_MAGIC.length).equals(POSIX_WRAP_MAGIC)) {
+    blob.fill(0);
+    return { ok: false, error: "invalid_wrapped_key_format" };
+  }
+  const sid = posixBindingId();
+  const sealKey = readOrCreatePosixSealKey(false);
+  const kek = derivePosixKek(sealKey, sid);
+  try {
+    const ivStart = POSIX_WRAP_MAGIC.length;
+    const tagStart = ivStart + 12;
+    const ctStart = tagStart + 16;
+    const iv = blob.subarray(ivStart, tagStart);
+    const tag = blob.subarray(tagStart, ctStart);
+    const ct = blob.subarray(ctStart);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", kek, iv);
+    decipher.setAAD(Buffer.from(sid, "utf8"));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
+    const out = plain.toString("base64");
+    plain.fill(0);
+    return { ok: true, value: out };
+  } catch {
+    return { ok: false, error: "posix_key_unwrap_failed" };
+  } finally {
+    blob.fill(0);
+    sealKey.fill(0);
+    kek.fill(0);
+  }
+}
+
+function invokePosix(op: "identity" | "protect" | "unprotect", b64?: string): DpapiResult {
+  try {
+    if (op === "identity") return { ok: true, value: posixBindingId() };
+    if (op === "protect") return posixProtect(b64);
+    if (op === "unprotect") return posixUnprotect(b64);
+    return { ok: false, error: "unknown_op" };
+  } catch (err) {
+    return { ok: false, error: String((err as Error)?.message || err).slice(0, 160) };
+  }
+}
+
 async function invoke(op: "identity" | "protect" | "unprotect", b64?: string): Promise<DpapiResult> {
+  if (process.platform !== "win32") {
+    return invokePosix(op, b64);
+  }
   try {
     return await dpapiWorker.run(op, b64);
   } catch (err) {

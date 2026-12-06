@@ -255,7 +255,7 @@ export const KrishaAvatar: React.FC<KrishaAvatarProps> = ({
   };
 
   return (
-    <div className="relative flex flex-col items-center justify-end w-full h-[580px] select-none pointer-events-auto overflow-visible ml-[400px] mt-[350px]">
+    <div className="relative flex flex-col items-center justify-end w-full h-[580px] select-none pointer-events-auto overflow-visible">
       {/* 1. FLOATING REACTION HEARTS & SPARKLES */}
       <AnimatePresence>
         {patReaction !== 'none' && (

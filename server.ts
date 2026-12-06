@@ -1,4 +1,4 @@
-﻿import express from "express";
+import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
@@ -3426,6 +3426,18 @@ class PowerShellWorker {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    this.proc.on("error", (err) => {
+      this.proc = null;
+      if (this.pending) {
+        clearTimeout(this.pending.timer);
+        const p = this.pending;
+        this.pending = null;
+        p.reject(new Error(`PowerShell worker error: ${String((err as Error)?.message || err)}`));
+      }
+    });
+    this.proc.stdin?.on("error", () => {
+      /* ignore EPIPE when worker fails to spawn */
+    });
     this.proc.stdout!.on("data", (d: Buffer) => this.onData(String(d)));
     this.proc.stderr!.on("data", () => {
       /* stderr noise (progress) is ignored */
@@ -3501,6 +3513,9 @@ class PowerShellWorker {
 const mouseWorker = new PowerShellWorker();
 
 async function runMouseScript(script: string, timeoutMs: number = MOUSE_PS_TIMEOUT_MS): Promise<string> {
+  if (process.platform !== "win32") {
+    throw new Error("Desktop PowerShell automation requires Windows (win32)");
+  }
   try {
     return await mouseWorker.run(script, timeoutMs);
   } catch (err) {
@@ -3939,8 +3954,6 @@ app.post("/api/computer/vision", async (req, res) => {
     res.json({ success: true, text, model: usedModel });
   } catch (err: any) {
     res.json({ success: false, reason: String(err?.message || err).slice(0, 300) });
-  }
-});
   }
 });
 
@@ -6106,6 +6119,14 @@ app.get('/api/approvals/containment-pending', (req, res) => {
 
 // Vite middleware & Static serving
 async function startServer() {
+  // Serve 3D model files directly and return a real 404 (not SPA index.html)
+  // when a model file is absent so GLTFLoader never parses HTML as JSON.
+  const modelDir = path.join(process.cwd(), "public", "model");
+  app.use("/model", express.static(modelDir));
+  app.use("/model", (_req, res) => {
+    res.status(404).json({ error: "Model asset not found" });
+  });
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },

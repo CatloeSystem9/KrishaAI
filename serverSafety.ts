@@ -185,8 +185,13 @@ function resolveStoreRootSync(): void {
       candidates.push({ root: resolved, protection: 'full' });
     }
   }
-  candidates.push({ root: path.join(process.env.ProgramData || 'C:\\ProgramData', 'Krisha', 'sandbox'), protection: 'full' });
-  candidates.push({ root: path.join(os.homedir(), 'AppData', 'Local', 'Krisha', 'sandbox'), protection: 'degraded' });
+  if (process.platform === 'win32') {
+    candidates.push({ root: path.join(process.env.ProgramData || 'C:\\ProgramData', 'Krisha', 'sandbox'), protection: 'full' });
+    candidates.push({ root: path.join(os.homedir(), 'AppData', 'Local', 'Krisha', 'sandbox'), protection: 'degraded' });
+  } else {
+    candidates.push({ root: '/var/lib/krisha/sandbox', protection: 'full' });
+    candidates.push({ root: path.join(os.homedir(), '.local', 'share', 'krisha', 'sandbox'), protection: 'degraded' });
+  }
 
   let rejectionNote: string | undefined;
   for (const candidate of candidates) {
@@ -1683,6 +1688,10 @@ function pipeDispatch(msg: any): { ok: boolean; error?: string; result?: unknown
 /** Create the recovery pipe. Squatting (name already taken) disables the
  *  recovery subsystem — fail-closed, surfaced. */
 export function startRecoveryPipe(): { available: boolean; error?: string } {
+  if (process.platform !== 'win32') {
+    recoveryAvailable = false;
+    return { available: false, error: 'recovery pipe requires Windows (win32)' };
+  }
   if (storeRoot === null) return { available: false, error: 'storage unavailable' };
   const server = net.createServer((socket) => {
     socket.setNoDelay(true);

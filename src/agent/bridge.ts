@@ -38,9 +38,12 @@ import { PowerShellKeyboardBackend } from './computer/powerShellKeyboard';
 import { createKeyboardTools } from './computer/keyboardTools';
 import { ComputerUseAgent } from './computerUse/computerUseAgent';
 import { createComputerUseTools } from './computerUse/computerUseTools';
-import { createComputerAchieveTool } from './computerAchieve/computerAchieveTool';
-import { createKrishaDriver } from './computerAchieve/krishaDriver';
-import { createKrishaVisionCall } from './computerAchieve/krishaVisionCall';
+import {
+  createComputerAchieveTool,
+  createKrishaDriver,
+  createKrishaVisionCall,
+  isScreenGoal,
+} from './computerUseGoal';
 import { AdaptiveObserver } from './observation/adaptiveObserver';
 import { BrowserAgent } from './browser/browserAgent';
 import { MultimodalService } from './multimodal/multimodalService';
@@ -504,35 +507,29 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   emergencyStop.onActivate(() => {
     achieveStopController.abort();
   });
-  emergencyStop.onDeactivate(() => {
-    // Best-effort: surface whether the server-side stop is still active, so
-    // the operator knows local deactivation alone does not lift server blocks.
-    void fetch('/api/safety/stop')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((body) => {
-        const snapshot = body?.result;
-        if (snapshot && snapshot.kind !== 'INACTIVE') {
-          console.warn(
-            `[E5] local emergency stop cleared, but server-side stop is still active (gen ${snapshot.generation}) — side-effecting server routes remain blocked until operator recovery.`,
-          );
-        }
-      })
-      .catch(() => {
-        /* server unreachable — local deactivation still stands */
-      });
-  });
+  if (typeof emergencyStop.onDeactivate === 'function') {
+    emergencyStop.onDeactivate(() => {
+      // Best-effort: surface whether the server-side stop is still active, so
+      // the operator knows local deactivation alone does not lift server blocks.
+      void fetch('/api/safety/stop')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((body) => {
+          const snapshot = body?.result;
+          if (snapshot && snapshot.kind !== 'INACTIVE') {
+            console.warn(
+              `[E5] local emergency stop cleared, but server-side stop is still active (gen ${snapshot.generation}) — side-effecting server routes remain blocked until operator recovery.`,
+            );
+          }
+        })
+        .catch(() => {
+          /* server unreachable — local deactivation still stands */
+        });
+    });
+  }
   const achieveSignal = (): AbortSignal => {
     if (achieveStopController.signal.aborted && !emergencyStop.isActive()) achieveStopController = new AbortController();
     return achieveStopController.signal;
   };
-  registry.registerAll(
-    createComputerAchieveTool({
-      driver: createKrishaDriver({ capture: captureSource, mouse: computerControl, keyboard: keyboardControl }),
-      visionCall: createKrishaVisionCall(),
-      getSignal: achieveSignal,
-      shouldStop: () => emergencyStop.isActive(),
-    })
-  );
   const safety = {
     gate: safetyGate,
     scoped: scopedPermissions,
@@ -597,6 +594,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     createComputerAchieveTool({
       driver: computerAchieveDriver,
       visionCall: createKrishaVisionCall(),
+      getSignal: achieveSignal,
       // The emergency stop (Ctrl+Alt+X) aborts a running screen task at once:
       // the local stop flag is polled between steps, and the server refuses
       // the route while the stop is active (the driver turns that refusal
