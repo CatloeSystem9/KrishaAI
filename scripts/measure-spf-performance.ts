@@ -3,8 +3,12 @@
  *
  * Usage: npx tsx scripts/measure-spf-performance.ts
  *
- * Measures local detection latency, redaction latency, memory usage and CPU
+ * Measures local detection latency, detect+redact latency, memory usage and CPU
  * overhead over repeated inspections. Pure local work — no network.
+ *
+ * Payloads are DETERMINISTIC (seeded), so two runs measure the same bytes and
+ * the same detector paths. For stable heap numbers run with GC exposed:
+ *   npx tsx --expose-gc scripts/measure-spf-performance.ts
  */
 import { spfFirewall, ScreenPrivacyFirewall, SpfAuditLog } from '../src/agent/spf/index';
 
@@ -32,17 +36,39 @@ function bench(label: string, iterations: number, run: () => void): { p50: numbe
   return result;
 }
 
+// Seeded generator: Math.random() made each run's payload (and potentially the
+// detector path it hit) differ, so results were not comparable between runs.
+let seed = 0x5eed;
+const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+const ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const token = () => Array.from({ length: 12 }, () => ALPHABET[Math.floor(rnd() * ALPHABET.length)]).join('');
+
 const CTX = { destination: 'perf-test', payloadKind: 'text' as const, transport: 'prompt' as const };
 
 // Payloads mirroring real traffic shapes.
 const SHORT_BENIGN = 'The meeting is at 3pm in room 4021';
 const SCREEN_SUMMARY = 'Visual Studio Code — 12 open editors, terminal shows npm run build, 3 errors in spf/firewall.ts. Buttons: Save, Run, Debug. Links: docs, settings.';
-const OCR_1KB = Array.from({ length: 20 }, (_, i) => `Row ${i}: value ${Math.random().toString(36).slice(2, 40)} status ok confidence 0.92`).join('\n');
-const OCR_10KB = Array.from({ length: 200 }, (_, i) => `Row ${i}: value ${Math.random().toString(36).slice(2, 40)} status ok confidence 0.92`).join('\n');
+const OCR_1KB = Array.from({ length: 20 }, (_, i) => `Row ${i}: value ${token()} status ok confidence 0.92`).join('\n');
+const OCR_10KB = Array.from({ length: 200 }, (_, i) => `Row ${i}: value ${token()} status ok confidence 0.92`).join('\n');
 const SECRET_1KB = `password: FAKE-Perf-Secret-1 ${OCR_1KB}`;
 const CHAT_BODY_MESSAGES = Array.from({ length: 16 }, (_, i) => ({ content: `${SCREEN_SUMMARY} (turn ${i})` }));
 
-console.log('=== SPF performance (local detection / redaction / guard overhead) ===\n');
+// Sanity: each benchmark must exercise the path its label claims. Warn (don't abort) if not.
+for (const [name, text, want] of [
+  ['SHORT_BENIGN', SHORT_BENIGN, 'allow'],
+  ['SCREEN_SUMMARY', SCREEN_SUMMARY, 'allow'],
+  ['OCR_1KB', OCR_1KB, 'allow'],
+  ['OCR_10KB', OCR_10KB, 'allow'],
+  ['SECRET_1KB', SECRET_1KB, 'redact'],
+] as const) {
+  const got = spfFirewall.inspectText(text, CTX).decision;
+  if (got !== want) console.warn(`WARNING: ${name} decided "${got}" (expected "${want}") — its benchmark would measure a different path than labelled.`);
+}
+
+const gc = (globalThis as { gc?: () => void }).gc;
+if (!gc) console.log('(heap delta is approximate: run with --expose-gc for stable numbers)');
+console.log('=== SPF performance (local detection / detect+redact / guard overhead) ===\n');
+gc?.();
 
 const memBefore = process.memoryUsage();
 const cpuBefore = process.cpuUsage();
@@ -66,10 +92,10 @@ bench('inspectJsonPayload — chat-shaped JSON', 500, () =>
   spfFirewall.inspectJsonPayload({ messages: CHAT_BODY_MESSAGES, memories: [SCREEN_SUMMARY] }, { destination: 'perf-json', payloadKind: 'json', transport: 'chat-history' })
 );
 
-console.log('\n--- redaction-only latency (pre-detected payload) ---');
+console.log('\n--- detect + redact with audit recording ---');
 const auditLog = new SpfAuditLog(500);
 const fwAudit = new ScreenPrivacyFirewall({ audit: auditLog, deadlineMs: 200 });
-bench('inspectText with audit recording (secret)', 1000, () => fwAudit.inspectText(`password: FAKE-x ${OCR_1KB}`, CTX));
+bench('inspectText detect+redact, audit recording (secret)', 1000, () => fwAudit.inspectText(`password: FAKE-x ${OCR_1KB}`, CTX));
 
 console.log('\n--- repeated observations (task §10) ---');
 bench('100 consecutive screen-summary inspections', 20, () => {
@@ -77,6 +103,7 @@ bench('100 consecutive screen-summary inspections', 20, () => {
 });
 
 const cpuAfter = process.cpuUsage(cpuBefore);
+gc?.();
 const memAfter = process.memoryUsage();
 
 console.log('\n--- totals ---');

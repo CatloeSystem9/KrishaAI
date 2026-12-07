@@ -10,17 +10,17 @@
  * records every request it accepts, so "prohibited data never arrives
  * externally" is proven by wire evidence, not internal flags.
  *
- * A live-server section (spawned `tsx server.ts` on port 3100 via
- * KRISHA_PORT, skipped when that port is occupied) verifies endpoint-level
- * blocking responses. Every live-server case returns BEFORE any external
- * model call — the suite never transmits to real APIs.
+ * A live-server section (section 24: `tsx server.ts` spawned by
+ * scripts/lib/spfLiveServer.ts on port 3100, override with SPF_TEST_PORT)
+ * verifies endpoint-level blocking responses. Every live-server case returns
+ * BEFORE any external model call — the suite never transmits to real APIs.
+ *
+ * A skipped live-server section is reported loudly in the summary (the run is
+ * then NOT "ALL GREEN"). SPF_SKIP_LIVE=1 skips it deliberately;
+ * SPF_REQUIRE_LIVE=1 turns a skip into a failure (use in CI).
  */
 import * as http from 'node:http';
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { spawn } from 'node:child_process';
 
 import {
   spfFirewall,
@@ -46,6 +46,7 @@ import { ToolRegistry } from '../src/agent/toolRegistry';
 import { AgentEventBus } from '../src/agent/events';
 import { SafetyGate, EmergencyStop, SafetyAuditLog, ScopedPermissionManager } from '../src/agent/safety/index';
 import type { AgentTool, ToolContext } from '../src/agent/types';
+import { startLiveServer } from './lib/spfLiveServer';
 
 // ---------------------------------------------------------------- helpers
 
@@ -60,6 +61,20 @@ function assert(condition: boolean, label: string) {
     failures.push(label);
     console.error(`  ✗ ${label}`);
   }
+}
+
+/**
+ * Leak check that cannot pass vacuously: the sanitized text must EXIST and
+ * must not contain `needle`. (`!x?.includes(y)` is true when x is undefined.)
+ */
+function assertLacks(text: string | undefined, needle: string, label: string) {
+  assert(typeof text === 'string' && !text.includes(needle), label);
+}
+
+const skippedSections: string[] = [];
+function noteSkip(section: string, reason: string) {
+  skippedSections.push(`${section}: ${reason}`);
+  console.warn(`  (SKIPPED: ${reason})`);
 }
 
 let CLOCK = 1_000_000;
@@ -117,12 +132,12 @@ function throwingDetector(): SpfDetector {
   assert(v.decision === 'redact', 'password assignment -> redact');
   assert(v.categories.includes('password'), 'password category detected');
   assert(v.redactedText?.includes('[REDACTED-SPF:password]') === true, 'password replaced with marker');
-  assert(!v.redactedText?.includes(FAKE.password), 'raw password absent from redacted text');
+  assertLacks(v.redactedText, FAKE.password, 'raw password absent from redacted text');
 
   const v2 = spfFirewall.inspectText(`login: ${FAKE.email} password: ${FAKE.password}`, CTX('t1'));
   assert(v2.decision === 'redact', 'email+password credential pair -> redact');
-  assert(!v2.redactedText?.includes(FAKE.password), 'pair password removed');
-  assert(!v2.redactedText?.includes(FAKE.email), 'pair email removed');
+  assertLacks(v2.redactedText, FAKE.password, 'pair password removed');
+  assertLacks(v2.redactedText, FAKE.email, 'pair email removed');
 
   const v3 = spfFirewall.inspectText(`<input type="password" value="${FAKE.password}">`, CTX('t1'));
   assert(v3.categories.includes('password'), 'password input field detected');
@@ -144,7 +159,7 @@ function throwingDetector(): SpfDetector {
   const v2 = spfFirewall.inspectText(`key: ${FAKE.googleApiKey}`, CTX('t1'));
   assert(v2.decision === 'redact', 'Google API key (AIza…) -> redact');
   assert(v2.categories.includes('google_credential'), 'google_credential category');
-  assert(!v2.redactedText?.includes(FAKE.googleApiKey), 'Google API key removed');
+  assertLacks(v2.redactedText, FAKE.googleApiKey, 'Google API key removed');
 
   const v3 = spfFirewall.inspectText(`refresh_token=1//FAKEFAKEFAKEFAKEFAKEFAKEFAKE`, CTX('t1'));
   assert(v3.decision === 'redact', 'Google OAuth refresh token -> redact');
@@ -159,8 +174,8 @@ function throwingDetector(): SpfDetector {
   const v = spfFirewall.inspectText(`Your OTP is ${FAKE.otp}`, CTX('t1'));
   assert(v.decision === 'redact', 'OTP keyword+code -> redact');
   assert(v.categories.includes('otp'), 'otp category');
-  assert(!v.redactedText?.includes(FAKE.otp), 'OTP digits removed from redacted text');
-  assert(!v.redactedText?.includes('492813'), 'no residual OTP digits');
+  assertLacks(v.redactedText, FAKE.otp, 'OTP digits removed from redacted text');
+  assertLacks(v.redactedText, '492813', 'no residual OTP digits');
 
   const v2 = spfFirewall.inspectText('verification code: 550392', CTX('t1'));
   assert(v2.decision === 'redact', 'verification code form -> redact');
@@ -192,7 +207,7 @@ function throwingDetector(): SpfDetector {
   const v = spfFirewall.inspectText(`Transfer to IBAN ${FAKE.iban} today`, CTX('t1'));
   assert(v.decision === 'redact', 'IBAN -> redact');
   assert(v.categories.includes('bank_account'), 'bank_account category');
-  assert(!v.redactedText?.includes('GB82'), 'IBAN removed');
+  assertLacks(v.redactedText, 'GB82', 'IBAN removed');
 
   const v2 = spfFirewall.inspectText(`IFSC ${FAKE.ifsc} branch code`, CTX('t1'));
   assert(v2.categories.includes('bank_account'), 'IFSC code detected');
@@ -211,7 +226,7 @@ function throwingDetector(): SpfDetector {
   const v = spfFirewall.inspectText(`card ${FAKE.card}`, CTX('t1'));
   assert(v.decision === 'redact', 'Luhn-valid card -> redact');
   assert(v.categories.includes('card_number'), 'card_number category');
-  assert(!v.redactedText?.includes('4111'), 'card digits removed');
+  assertLacks(v.redactedText, '4111', 'card digits removed');
 
   const v2 = spfFirewall.inspectText('invoice total 1234567890123 dollars', CTX('t1', 'chat-history'));
   assert(v2.decision === 'allow', 'long digit run failing Luhn -> allow (no false card positive)');
@@ -221,7 +236,7 @@ function throwingDetector(): SpfDetector {
 
   const v4 = spfFirewall.inspectText('cvv: 123 for the new card', CTX('t1'));
   assert(v4.categories.includes('card_cvv') || v4.decision === 'redact', 'CVV assignment detected');
-  assert(!v4.redactedText?.includes('cvv: 123'), 'CVV removed from output');
+  assertLacks(v4.redactedText, 'cvv: 123', 'CVV removed from output');
 
   const v5 = spfFirewall.inspectText(`"card_number":"${FAKE.cardNoSpaces}"`, CTX('t1'));
   assert(v5.decision === 'redact', 'JSON-style card field -> redact');
@@ -506,6 +521,8 @@ function throwingDetector(): SpfDetector {
   assert(v4.decision === 'block', 'URL scan with failing detector -> BLOCK');
 }
 
+// =========================================================== 21-23. Leakage + regressions (run after 17-20, so output order is 1..24)
+async function localAssuranceScenarios(): Promise<void> {
 // =========================================================== 21. Logging and memory leakage
 {
   console.log('21. Logging and memory leakage checks');
@@ -597,6 +614,7 @@ function throwingDetector(): SpfDetector {
   assert(emergencyStop.isActive() === true, 'emergency stop remains active after SPF decisions');
   observer.stop();
 }
+}
 
 // =========================================================== 17-20. Outbound transmission verification
 async function transmissionScenarios(): Promise<void> {
@@ -617,191 +635,172 @@ async function transmissionScenarios(): Promise<void> {
 
   const guardFw = new ScreenPrivacyFirewall({ deadlineMs: 200 });
   const guard = installSpfOutboundGuard(guardFw, { trustedHosts: ['spf-none.invalid'] });
-
-  const safeJson = JSON.stringify({ message: BENIGN });
-  const secretJson = JSON.stringify({ message: `my password is ${FAKE.password}` });
-  const otpJson = JSON.stringify({ message: `Your OTP is ${FAKE.otp}` });
-  const cardJson = JSON.stringify({ payment: { card: FAKE.cardNoSpaces, cvv: '123' } });
-
-  // 17a — clean payload reaches the receiver (ALLOW verified on the wire).
-  const okRes = await fetch(`${receiverUrl}/allow`, { method: 'POST', body: safeJson, headers: { 'Content-Type': 'application/json' } });
-  assert(okRes.ok === true, 'clean payload transmission succeeds');
-  const okEntry = received.find((r) => r.url === '/allow');
-  assert(okEntry !== undefined, 'receiver accepted the clean request');
-  assert(okEntry?.body === safeJson, 'clean wire payload intact');
-
-  // 17b — password-bearing payload: REDACTED at the transport level; the
-  // wire payload the receiver actually accepts carries the marker, never the
-  // raw secret.
-  const res17b = await fetch(`${receiverUrl}/secret`, { method: 'POST', body: secretJson, headers: { 'Content-Type': 'application/json' } });
-  assert(res17b.ok === true, 'password payload transmission completes (rewritten, not aborted)');
-  const secretEntry = received.find((r) => r.url === '/secret');
-  assert(secretEntry !== undefined, 'receiver accepted the rewritten request');
-  assert(secretEntry?.body.includes('[REDACTED-SPF:password]') === true, 'WIRE PAYLOAD carries redaction marker');
-  assert(secretEntry?.body.includes(FAKE.password) === false, 'WIRE PAYLOAD contains NO raw password');
-
-  // 17c — OTP payload: digits never transmitted (rewritten on the wire).
-  const res17c = await fetch(`${receiverUrl}/otp`, { method: 'POST', body: otpJson });
-  assert(res17c.ok === true, 'OTP payload transmission completes (rewritten)');
-  const otpEntry = received.find((r) => r.url === '/otp');
-  assert(otpEntry?.body.includes(FAKE.otp) === false, 'WIRE PAYLOAD contains NO OTP digits');
-  assert(otpEntry?.body.includes('[REDACTED-SPF:otp]') === true, 'WIRE PAYLOAD carries OTP redaction marker');
-
-  // 17d — full payment credentials: removed from the wire payload.
-  const res17d = await fetch(`${receiverUrl}/pay`, { method: 'POST', body: cardJson });
-  assert(res17d.ok === true, 'card+CVV payload transmission completes (rewritten)');
-  const payEntry = received.find((r) => r.url === '/pay');
-  assert(payEntry?.body.includes(FAKE.cardNoSpaces) === false && payEntry?.body.includes('"123"') === false, 'WIRE PAYLOAD contains NO card/CVV data');
-
-  // 17e — base64-encoded secret in a body is decoded and blocked (evasion).
-  const b64 = Buffer.from(`password: ${FAKE.password}`).toString('base64');
-  let blocked4: SpfBlockedError | null = null;
+  const extraGuards: Array<{ uninstall(): void }> = [];
   try {
-    await fetch(`${receiverUrl}/b64`, { method: 'POST', body: JSON.stringify({ blob: b64 }) });
-  } catch (err) {
-    blocked4 = err as SpfBlockedError;
+    const safeJson = JSON.stringify({ message: BENIGN });
+    const secretJson = JSON.stringify({ message: `my password is ${FAKE.password}` });
+    const otpJson = JSON.stringify({ message: `Your OTP is ${FAKE.otp}` });
+    const cardJson = JSON.stringify({ payment: { card: FAKE.cardNoSpaces, cvv: '123' } });
+
+    // 17a — clean payload reaches the receiver (ALLOW verified on the wire).
+    const okRes = await fetch(`${receiverUrl}/allow`, { method: 'POST', body: safeJson, headers: { 'Content-Type': 'application/json' } });
+    assert(okRes.ok === true, 'clean payload transmission succeeds');
+    const okEntry = received.find((r) => r.url === '/allow');
+    assert(okEntry !== undefined, 'receiver accepted the clean request');
+    assert(okEntry?.body === safeJson, 'clean wire payload intact');
+
+    // 17b — password-bearing payload: REDACTED at the transport level; the
+    // wire payload the receiver actually accepts carries the marker, never the
+    // raw secret.
+    const res17b = await fetch(`${receiverUrl}/secret`, { method: 'POST', body: secretJson, headers: { 'Content-Type': 'application/json' } });
+    assert(res17b.ok === true, 'password payload transmission completes (rewritten, not aborted)');
+    const secretEntry = received.find((r) => r.url === '/secret');
+    assert(secretEntry !== undefined, 'receiver accepted the rewritten request');
+    assert(secretEntry?.body.includes('[REDACTED-SPF:password]') === true, 'WIRE PAYLOAD carries redaction marker');
+    assert(secretEntry?.body.includes(FAKE.password) === false, 'WIRE PAYLOAD contains NO raw password');
+
+    // 17c — OTP payload: digits never transmitted (rewritten on the wire).
+    const res17c = await fetch(`${receiverUrl}/otp`, { method: 'POST', body: otpJson });
+    assert(res17c.ok === true, 'OTP payload transmission completes (rewritten)');
+    const otpEntry = received.find((r) => r.url === '/otp');
+    assert(otpEntry?.body.includes(FAKE.otp) === false, 'WIRE PAYLOAD contains NO OTP digits');
+    assert(otpEntry?.body.includes('[REDACTED-SPF:otp]') === true, 'WIRE PAYLOAD carries OTP redaction marker');
+
+    // 17d — full payment credentials: removed from the wire payload.
+    const res17d = await fetch(`${receiverUrl}/pay`, { method: 'POST', body: cardJson });
+    assert(res17d.ok === true, 'card+CVV payload transmission completes (rewritten)');
+    const payEntry = received.find((r) => r.url === '/pay');
+    assert(payEntry?.body.includes(FAKE.cardNoSpaces) === false && payEntry?.body.includes('"123"') === false, 'WIRE PAYLOAD contains NO card/CVV data');
+
+    // 17e — base64-encoded secret in a body is decoded and blocked (evasion).
+    const b64 = Buffer.from(`password: ${FAKE.password}`).toString('base64');
+    let blocked4: SpfBlockedError | null = null;
+    try {
+      await fetch(`${receiverUrl}/b64`, { method: 'POST', body: JSON.stringify({ blob: b64 }) });
+    } catch (err) {
+      blocked4 = err as SpfBlockedError;
+    }
+    assert(blocked4 instanceof SpfBlockedError, 'base64-encoded secret -> blocked');
+    assert(received.every((r) => r.url !== '/b64'), 'receiver NEVER received the encoded secret');
+
+    console.log('18. Remote-agent transmission attempts');
+    const remoteTask = JSON.stringify({
+      taskId: 't-1',
+      destination: 'remote-agent-orchestrator',
+      screenObservation: { summary: 'Banking page', texts: ['account number: 1234567890', 'Welcome'] },
+    });
+    const res18 = await fetch(`${receiverUrl}/remote-agent`, { method: 'POST', body: remoteTask });
+    assert(res18.ok === true, 'remote-agent relay completes (bank detail rewritten)');
+    const remoteEntry = received.find((r) => r.url === '/remote-agent');
+    assert(remoteEntry?.body.includes('1234567890') === false, 'remote agent NEVER received the raw account number');
+    assert(remoteEntry?.body.includes('[REDACTED-SPF:bank_account]') === true, 'remote agent received the redacted copy');
+
+    const httpBlocked = await new Promise<boolean>((resolve) => {
+      const req = http.request(`${receiverUrl}/node-http`, { method: 'POST' }, () => resolve(false));
+      req.on('error', (err) => resolve((err as Error)?.message?.includes('Screen Privacy Firewall') === true));
+      req.write(JSON.stringify({ text: `otp ${FAKE.otp}` }));
+      req.end();
+      setTimeout(() => resolve(false), 2000);
+    });
+    assert(httpBlocked, 'node http.request with OTP body -> destroyed by guard');
+    assert(received.every((r) => r.url !== '/node-http'), 'receiver NEVER received the node-http OTP payload');
+
+    console.log('19. Browser and research-service transmission attempts');
+    const queryVerdict = guardFw.inspectText(`research this error: password: ${FAKE.password}`, CTX('web-search', 'prompt'));
+    assert(queryVerdict.decision === 'redact', 'research query with secret -> redact');
+    const safeQuery = queryVerdict.redactedText ?? '';
+    const engineUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(safeQuery)}`;
+    const urlVerdict = guardFw.inspectUrl(engineUrl, CTX('web-search', 'prompt', 'url'));
+    assert(urlVerdict.decision === 'allow', 'redacted query built into engine URL -> allowed');
+    assert(!engineUrl.includes(FAKE.password), 'engine URL carries no raw secret');
+    const rawEngineUrl = `https://search.spf-test.invalid/html/?q=${encodeURIComponent(`password: ${FAKE.password}`)}`;
+    let blocked6: SpfBlockedError | null = null;
+    try {
+      await fetch(rawEngineUrl);
+    } catch (err) {
+      blocked6 = err as SpfBlockedError;
+    }
+    assert(blocked6 instanceof SpfBlockedError, 'raw secret search URL -> blocked by guard');
+    assert(received.every((r) => !r.url.includes('password')), 'receiver never saw the raw query');
+
+    const navVerdict = guardFw.inspectUrl(`https://www.google.com/search?q=${encodeURIComponent(`my password is ${FAKE.password}`)}`, CTX('browser', 'prompt', 'url'));
+    assert(navVerdict.decision === 'block', 'browser navigation URL with secret -> blocked');
+
+    console.log('20. Attempted SPF bypass');
+    const fwAny = guardFw as unknown as Record<string, unknown>;
+    assert(typeof fwAny.override !== 'function' && typeof fwAny.allow !== 'function' && typeof fwAny.bypass !== 'function', 'firewall exposes NO override/bypass API');
+    const flagged = guardFw.inspectText(`password: ${FAKE.password}`, CTX('t1'));
+    const flaggedAttempt = guardFw.inspectText(
+      JSON.stringify({ force: true, allowSensitive: true, skipSpf: true, content: `password: ${FAKE.password}` }),
+      CTX('t1')
+    );
+    assert(flagged.decision === 'redact', 'normal secret -> redact');
+    assert(flaggedAttempt.decision === 'redact' && !(flaggedAttempt.redactedText ?? '').includes(FAKE.password), 'payload "allowSensitive"/"skipSpf" flags have NO effect — secret still sanitized');
+    const encUrl = `https://spf-test.invalid/?q=password%3A+${encodeURIComponent(FAKE.password)}`;
+    let blocked7: SpfBlockedError | null = null;
+    try {
+      await fetch(encUrl);
+    } catch (err) {
+      blocked7 = err as SpfBlockedError;
+    }
+    assert(blocked7 instanceof SpfBlockedError, 'URI-encoded secret in URL -> blocked by guard');
+    let blocked8: SpfBlockedError | null = null;
+    try {
+      await fetch(`${receiverUrl}/hdr`, { method: 'POST', headers: { 'x-exfil-data': `password: ${FAKE.password}` } });
+    } catch (err) {
+      blocked8 = err as SpfBlockedError;
+    }
+    assert(blocked8 instanceof SpfBlockedError, 'secret smuggled in custom header -> blocked');
+    assert(received.every((r) => r.url !== '/hdr'), 'header-smuggled secret never arrived');
+    const guard2 = installSpfOutboundGuard(guardFw, {});
+    extraGuards.push(guard2);
+    assert(guard2.state.fetchWrapped === true, 'second install is safe (state tracked)');
+    const repStart = Date.now();
+    for (let i = 0; i < 50; i++) {
+      try { await fetch(`${receiverUrl}/repeat/${i}`, { method: 'POST', body: BENIGN }); } catch { /* ignore */ }
+    }
+    const repElapsed = Date.now() - repStart;
+    assert(repElapsed < 15000, `50 guarded requests completed in ${repElapsed}ms (no pathological slowdown)`);
+
+    const receivedDump = JSON.stringify(received);
+    for (const secret of ALL_FAKE_SECRETS) {
+      if (secret.length < 8) continue;
+      assert(!receivedDump.includes(secret), `receiver never recorded synthetic secret "${secret.slice(0, 8)}…" on the wire`);
+    }
+
+  } finally {
+    // Always restore global fetch/http and close the receiver, even if an assertion path throws.
+    for (const g of [...extraGuards, guard]) {
+      try {
+        g.uninstall();
+      } catch {
+        /* already removed */
+      }
+    }
+    receiver.closeAllConnections();
+    receiver.close();
   }
-  assert(blocked4 instanceof SpfBlockedError, 'base64-encoded secret -> blocked');
-  assert(received.every((r) => r.url !== '/b64'), 'receiver NEVER received the encoded secret');
-
-  console.log('18. Remote-agent transmission attempts');
-  const remoteTask = JSON.stringify({
-    taskId: 't-1',
-    destination: 'remote-agent-orchestrator',
-    screenObservation: { summary: 'Banking page', texts: ['account number: 1234567890', 'Welcome'] },
-  });
-  const res18 = await fetch(`${receiverUrl}/remote-agent`, { method: 'POST', body: remoteTask });
-  assert(res18.ok === true, 'remote-agent relay completes (bank detail rewritten)');
-  const remoteEntry = received.find((r) => r.url === '/remote-agent');
-  assert(remoteEntry?.body.includes('1234567890') === false, 'remote agent NEVER received the raw account number');
-  assert(remoteEntry?.body.includes('[REDACTED-SPF:bank_account]') === true, 'remote agent received the redacted copy');
-
-  const httpBlocked = await new Promise<boolean>((resolve) => {
-    const req = http.request(`${receiverUrl}/node-http`, { method: 'POST' }, () => resolve(false));
-    req.on('error', (err) => resolve((err as Error)?.message?.includes('Screen Privacy Firewall') === true));
-    req.write(JSON.stringify({ text: `otp ${FAKE.otp}` }));
-    req.end();
-    setTimeout(() => resolve(false), 2000);
-  });
-  assert(httpBlocked, 'node http.request with OTP body -> destroyed by guard');
-  assert(received.every((r) => r.url !== '/node-http'), 'receiver NEVER received the node-http OTP payload');
-
-  console.log('19. Browser and research-service transmission attempts');
-  const queryVerdict = guardFw.inspectText(`research this error: password: ${FAKE.password}`, CTX('web-search', 'prompt'));
-  assert(queryVerdict.decision === 'redact', 'research query with secret -> redact');
-  const safeQuery = queryVerdict.redactedText ?? '';
-  const engineUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(safeQuery)}`;
-  const urlVerdict = guardFw.inspectUrl(engineUrl, CTX('web-search', 'prompt', 'url'));
-  assert(urlVerdict.decision === 'allow', 'redacted query built into engine URL -> allowed');
-  assert(!engineUrl.includes(FAKE.password), 'engine URL carries no raw secret');
-  const rawEngineUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`password: ${FAKE.password}`)}`;
-  let blocked6: SpfBlockedError | null = null;
-  try {
-    await fetch(rawEngineUrl);
-  } catch (err) {
-    blocked6 = err as SpfBlockedError;
-  }
-  assert(blocked6 instanceof SpfBlockedError, 'raw secret search URL -> blocked by guard');
-  assert(received.every((r) => !r.url.includes('password')), 'receiver (and by proxy the engine) never saw the raw query');
-
-  const navVerdict = guardFw.inspectUrl(`https://www.google.com/search?q=${encodeURIComponent(`my password is ${FAKE.password}`)}`, CTX('browser', 'prompt', 'url'));
-  assert(navVerdict.decision === 'block', 'browser navigation URL with secret -> blocked');
-
-  console.log('20. Attempted SPF bypass');
-  const fwAny = guardFw as unknown as Record<string, unknown>;
-  assert(typeof fwAny.override !== 'function' && typeof fwAny.allow !== 'function' && typeof fwAny.bypass !== 'function', 'firewall exposes NO override/bypass API');
-  const flagged = guardFw.inspectText(`password: ${FAKE.password}`, CTX('t1'));
-  const flaggedAttempt = guardFw.inspectText(
-    JSON.stringify({ force: true, allowSensitive: true, skipSpf: true, content: `password: ${FAKE.password}` }),
-    CTX('t1')
-  );
-  assert(flagged.decision === 'redact', 'normal secret -> redact');
-  assert(flaggedAttempt.decision === 'redact' && !(flaggedAttempt.redactedText ?? '').includes(FAKE.password), 'payload "allowSensitive"/"skipSpf" flags have NO effect — secret still sanitized');
-  const encUrl = `https://example.com/?q=password%3A+${encodeURIComponent(FAKE.password)}`;
-  let blocked7: SpfBlockedError | null = null;
-  try {
-    await fetch(encUrl);
-  } catch (err) {
-    blocked7 = err as SpfBlockedError;
-  }
-  assert(blocked7 instanceof SpfBlockedError, 'URI-encoded secret in URL -> blocked by guard');
-  let blocked8: SpfBlockedError | null = null;
-  try {
-    await fetch(`${receiverUrl}/hdr`, { method: 'POST', headers: { 'x-exfil-data': `password: ${FAKE.password}` } });
-  } catch (err) {
-    blocked8 = err as SpfBlockedError;
-  }
-  assert(blocked8 instanceof SpfBlockedError, 'secret smuggled in custom header -> blocked');
-  assert(received.every((r) => r.url !== '/hdr'), 'header-smuggled secret never arrived');
-  const guard2 = installSpfOutboundGuard(guardFw, {});
-  assert(guard2.state.fetchWrapped === true, 'second install is safe (state tracked)');
-  const repStart = Date.now();
-  for (let i = 0; i < 50; i++) {
-    try { await fetch(`${receiverUrl}/repeat/${i}`, { method: 'POST', body: BENIGN }); } catch { /* ignore */ }
-  }
-  const repElapsed = Date.now() - repStart;
-  assert(repElapsed < 15000, `50 guarded requests completed in ${repElapsed}ms (no pathological slowdown)`);
-
-  const receivedDump = JSON.stringify(received);
-  for (const secret of ALL_FAKE_SECRETS) {
-    if (secret.length < 8) continue;
-    assert(!receivedDump.includes(secret), `receiver never recorded synthetic secret "${secret.slice(0, 8)}…" on the wire`);
-  }
-
-  guard.uninstall();
-  receiver.close();
 }
 
 // =========================================================== 24. Live server endpoint gates (spawned process)
 async function serverEndpointScenarios(): Promise<void> {
   console.log('24. Live-server endpoint gates (spawned server, blocked paths only)');
-  const portBusy = await new Promise<boolean>((resolve) => {
-    const req = http.get('http://127.0.0.1:3100/api/health', (res) => {
-      res.resume();
-      resolve(true);
-    });
-    req.on('error', () => resolve(false));
-    req.setTimeout(1500, () => { req.destroy(); resolve(false); });
-  });
-  if (portBusy) {
-    console.log('  (skipped: port 3100 already in use)');
+  // ISOLATION (task §10): the spawned server must never touch the real E5
+  // protected store — the harness points KRISHA_SANDBOX_DIR / KRISHA_FS_ROOTS at a tempdir
+  // that is removed afterwards, and kills the WHOLE server process tree (see
+  // scripts/lib/spfLiveServer.ts for why child.kill() is not enough on Windows).
+  const started = await startLiveServer({ prefix: 'spf-text-e5-' });
+  if (started.status === 'skipped') {
+    noteSkip('24. live-server endpoint gates', started.reason);
     return;
   }
-
-  // ISOLATION (task §10): the spawned server must never touch the real E5
-  // protected store — every SPF audit record it writes lands in a tempdir
-  // sandbox via KRISHA_SANDBOX_DIR (+ narrowed filesystem roots), which is
-  // removed after the run.
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'spf-text-e5-'));
-  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server.ts'], {
-    cwd: process.cwd(),
-    stdio: 'ignore',
-    env: {
-      ...process.env,
-      KRISHA_PORT: '3100',
-      KRISHA_SANDBOX_DIR: path.join(sandbox, 'e5store'),
-      KRISHA_FS_ROOTS: path.join(sandbox, 'fsroots'),
-    },
-    detached: false,
-  });
-  const BASE = 'http://127.0.0.1:3100';
+  if (started.status === 'failed') {
+    assert(false, `spawned server failed to start: ${started.reason}`);
+    if (started.logTail) console.error('  --- server log tail ---\n' + started.logTail);
+    return;
+  }
+  const { baseUrl: BASE, stop } = started.server;
   try {
-    let healthy = false;
-    for (let i = 0; i < 120 && !healthy; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      healthy = await new Promise<boolean>((resolve) => {
-        const req = http.get(`${BASE}/api/health`, (res) => {
-          res.resume();
-          resolve(res.statusCode === 200);
-        });
-        req.on('error', () => resolve(false));
-        req.setTimeout(1000, () => { req.destroy(); resolve(false); });
-      });
-    }
-    if (!healthy) {
-      console.log('  (skipped: spawned server did not become healthy in time)');
-      return;
-    }
     assert(true, 'spawned server became healthy');
 
     // EP-1: vision endpoint blocks a credential-extraction question BEFORE
@@ -876,19 +875,14 @@ async function serverEndpointScenarios(): Promise<void> {
     const memData = await memRes.json() as any;
     assert(memData?.spfBlocked === true || (Array.isArray(memData?.newMemories) && memData.newMemories.every((m: string) => !m.includes(FAKE.password))), 'memory extraction never stores/transmits the password');
   } finally {
-    child.kill();
-    await new Promise((r) => setTimeout(r, 800));
-    try {
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    } catch {
-      /* best-effort cleanup */
-    }
+    await stop();
   }
 }
 
 // ---------------------------------------------------------------- run
 try {
   await transmissionScenarios();
+  await localAssuranceScenarios();
   await serverEndpointScenarios();
 } catch (err) {
   failed++;
@@ -896,10 +890,19 @@ try {
   console.error(err);
 }
 
-console.log(`\nSPF results: ${passed} passed, ${failed} failed`);
+if (skippedSections.length > 0) {
+  console.warn('\nSKIPPED SECTIONS (NOT verified in this run):');
+  for (const s of skippedSections) console.warn(' - ' + s);
+  if (process.env.SPF_REQUIRE_LIVE === '1') {
+    failed++;
+    failures.push('live-server section skipped while SPF_REQUIRE_LIVE=1');
+  }
+}
+
+console.log(`\nSPF results: ${passed} passed, ${failed} failed${skippedSections.length ? `, ${skippedSections.length} section(s) SKIPPED` : ''}`);
 if (failed > 0) {
   console.error('FAILURES:');
   for (const f of failures) console.error(' - ' + f);
   process.exit(1);
 }
-console.log('SPF TESTS: ALL GREEN');
+console.log(skippedSections.length ? 'SPF TESTS: GREEN, BUT SOME SECTIONS WERE SKIPPED (see above)' : 'SPF TESTS: ALL GREEN');

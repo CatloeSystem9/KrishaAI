@@ -1,6 +1,6 @@
-﻿/**
- * SPF VISUAL â€” security test suite for local screenshot OCR inspection and
- * irreversible region redaction (remediation task Â§8).
+/**
+ * SPF VISUAL — security test suite for local screenshot OCR inspection and
+ * irreversible region redaction (remediation task §8).
  *
  * Usage:  npx tsx scripts/test-spf-visual.ts
  * Exit:   non-zero on any failure.
@@ -8,10 +8,14 @@
  * SYNTHETIC SCREENSHOTS ONLY (text drawn via System.Drawing on local
  * canvases). No real API is contacted: the spawned live server (isolated
  * KRISHA_SANDBOX_DIR tmpdir store) runs with an EMPTY GEMINI_API_KEY so the
- * model call can never succeed â€” SPF visual decisions are observed through
+ * model call can never succeed — SPF visual decisions are observed through
  * the content-free `spfImage` response metadata, and the ACTUAL OUTBOUND
  * payload is verified at wire level against a controlled local HTTP
  * receiver (receiver-side re-OCR + pixel sampling of the original region).
+ *
+ * A skipped live-server section (section 21) is reported in the summary and the
+ * run is then NOT "ALL GREEN". SPF_SKIP_LIVE=1 skips it deliberately;
+ * SPF_REQUIRE_LIVE=1 turns a skip into a failure (use in CI).
  *
  * The real E5 protected store is never touched by this suite: verify with
  * scripts/spf-real-store-status.ts before and after.
@@ -22,6 +26,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { spawn } from 'node:child_process';
+import { startLiveServer } from './lib/spfLiveServer';
 
 import {
   OcrWorker,
@@ -34,18 +39,28 @@ import {
   type OcrLine,
 } from '../src/agent/spf/visualInspection';
 
+if (process.platform !== 'win32') {
+  console.error('SPF VISUAL tests need Windows (PowerShell, System.Drawing, Windows.Media.Ocr).');
+  process.exit(2);
+}
+
 // ---------------------------------------------------------------- helpers
 
 let passed = 0;
 let failed = 0;
 const failures: string[] = [];
+const skippedSections: string[] = [];
+function noteSkip(section: string, reason: string) {
+  skippedSections.push(`${section}: ${reason}`);
+  console.warn(`  (SKIPPED: ${reason})`);
+}
 
 function assert(condition: boolean, label: string) {
   if (condition) passed++;
   else {
     failed++;
     failures.push(label);
-    console.error(`  âœ— ${label}`);
+    console.error(`  ✗ ${label}`);
   }
 }
 
@@ -53,13 +68,13 @@ function assert(condition: boolean, label: string) {
 const SECRETS = {
   password: 'password: FAKE-Visual-Pw-951',
   otp: 'Your verification code is 462913',
-  googleKey: 'AIzaFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE',
+  googleKey: 'AIza' + 'F'.repeat(35), // exactly 35 chars after 'AIza' (the detector requires the precise length)
   bank: 'account number: 8837462910',
   card: 'card 4917 4810 0055 8813, cvv: 731',
 };
 
 const ALL_SECRET_STRINGS = Object.values(SECRETS);
-const SECRET_TOKENS = ['FAKE-Visual-Pw-951', '462913', 'AIzaFAKEFAKE', '8837462910', '4917 4810 0055 8813', 'cvv: 731'];
+const SECRET_TOKENS = ['FAKE-Visual-Pw-951', '462913', 'AIzaFFFFFFFF', '8837462910', '4917 4810 0055 8813', 'cvv: 731'];
 
 // ------------------------------------------------- synthetic image factory
 
@@ -125,7 +140,10 @@ function runPowerShell(scriptPath: string, args: string[]): Promise<string> {
     let err = '';
     proc.stdout!.on('data', (d: Buffer) => (out += String(d)));
     proc.stderr!.on('data', (d: Buffer) => (err += String(d)));
-    proc.on('exit', (code) =>
+    proc.on('error', (e) => reject(new Error(`could not start powershell.exe: ${e.message}`)));
+    // 'close', not 'exit': 'exit' can fire before stdout is fully drained and
+    // would truncate large base64 payloads (flaky "image generation failed").
+    proc.on('close', (code) =>
       code === 0 ? resolve(out.trim()) : reject(new Error(`ps failed (${code}): ${err.slice(0, 300)}`))
     );
   });
@@ -155,7 +173,7 @@ $bmp.Dispose()
 );
 
 /** Multi-frame container composer (animated GIF / multi-page TIFF) built
- *  from per-frame PNG payloads via the WPF bitmap encoders â€” GDI+ cannot
+ *  from per-frame PNG payloads via the WPF bitmap encoders — GDI+ cannot
  *  author multi-frame GIF/TIFF reliably, WPF can. */
 fs.writeFileSync(
   COMPOSE_SCRIPT,
@@ -263,10 +281,10 @@ async function realPipelineScenarios(realWorker: OcrWorker): Promise<void> {
   console.log('3. Visible Google API key');
   // Exactly 35 chars after 'AIza' (the detector requires the precise length).
   // 20px: Windows OCR reliably reads this size (smaller sizes produce empty
-  // or merged OCR results for long random strings â€” an honest engine
+  // or merged OCR results for long random strings — an honest engine
   // limitation, documented in the completion report). The detector tolerates
   // the engine's AIza->Alza reading.
-  const googleKeyFixed = 'AIza' + 'F'.repeat(35);
+  const googleKeyFixed = SECRETS.googleKey;
   const gkImg = await drawImage([{ text: googleKeyFixed, y: 40, size: 20 }], { width: 760, height: 140 });
   const gk = await inspectImageForTransmission(gkImg, opts);
   assert(gk.decision === 'redact', 'Google API key screenshot -> REDACT');
@@ -319,16 +337,15 @@ async function realPipelineScenarios(realWorker: OcrWorker): Promise<void> {
   assert(large.decision === 'redact', '28px text at 1024w -> REDACT');
 
   console.log('9. Resized and cropped derivatives');
-  const resizedImg = await drawImage([{ text: SECRETS.password, y: 40 }], { width: 900, height: 140 });
-  // Simulate the pipeline's resize derivative by downscaling via JPEG re-draw at 512w.
+  // NOTE: these are RE-RENDERS at the derivative's size/format (smaller font, JPEG), not pixel-level
+  // downscales/crops of one capture; they cover small-size OCR behaviour, not resampling artefacts.
   const resized = await drawImage([{ text: SECRETS.password, y: 30, size: 14 }], { width: 512, height: 110, format: 'jpeg' });
   const resizedVerdict = await inspectImageForTransmission(resized, opts);
-  assert(resizedVerdict.decision === 'redact', 'resized derivative (512w JPEG) -> REDACT');
+  assert(resizedVerdict.decision === 'redact', 'small re-render (512w JPEG, 14px) -> REDACT');
   // Cropped derivative: only the secret region of the image (left strip).
   const cropStrip = await drawImage([{ text: SECRETS.password, x: 10, y: 30, size: 16 }], { width: 340, height: 90, format: 'jpeg' });
   const cropped = await inspectImageForTransmission(cropStrip, opts);
-  assert(cropped.decision === 'redact', 'cropped derivative -> REDACT');
-  void resizedImg;
+  assert(cropped.decision === 'redact', 'narrow re-render (340w JPEG) -> REDACT');
 
   console.log('10. Ordinary screenshot with no sensitive information');
   const cleanImg = await drawImage([{ text: 'Quarterly design review agenda', y: 40 }, { text: 'Project status: on track', y: 90 }]);
@@ -340,7 +357,7 @@ async function realPipelineScenarios(realWorker: OcrWorker): Promise<void> {
   return;
 }
 
-/** Shared controlled receiver state â€” every wire-level assertion reads these. */
+/** Shared controlled receiver state — every wire-level assertion reads these. */
 let sharedRecords: Array<{ url: string; body: string }> = [];
 let sharedReceiverUrl = '';
 let sharedReceiver: http.Server | null = null;
@@ -368,14 +385,14 @@ async function wireVerification(realWorker: OcrWorker, receiverUrl: string): Pro
   const received = sharedRecords;
   const opts: VisualInspectionOptions = { worker: realWorker, deadlineMs: 30000, opTimeoutMs: 20000 };
 
-  // 11a â€” safe image: pipeline ALLOW payload arrives intact on the wire.
+  // 11a — safe image: pipeline ALLOW payload arrives intact on the wire.
   const cleanImg = await drawImage([{ text: 'Status report for the team meeting', y: 40 }]);
   const clean = await inspectImageForTransmission(cleanImg, opts);
   await fetch(`${receiverUrl}/clean`, { method: 'POST', body: clean.payload ?? '' });
   const cleanEntry = received.find((r) => r.url === '/clean');
   assert(cleanEntry?.body === cleanImg, 'WIRE: safe image arrives INTACT (byte-identical)');
 
-  // 11b â€” sensitive image: the ORIGINAL capture never reaches the wire.
+  // 11b — sensitive image: the ORIGINAL capture never reaches the wire.
   const pwImg = await drawImage([{ text: SECRETS.password, y: 30 }, { text: 'Welcome to the dashboard', y: 90 }]);
   const pw = await inspectImageForTransmission(pwImg, opts);
   const origFindings = pw.categories;
@@ -401,17 +418,16 @@ async function wireVerification(realWorker: OcrWorker, receiverUrl: string): Pro
   const pwLine = (origOcr.lines ?? []).find((l) => l.t.includes('password') || l.t.includes('FAKE'));
   assert(pwLine !== undefined, 'original OCR located the password line (precondition)');
   if (pwLine) {
-    const pad = 4;
     const before = await blackFraction(pwImg, { x: pwLine.x, y: pwLine.y, w: pwLine.w, h: pwLine.h });
     const after = await blackFraction(pwEntry!.body, { x: pwLine.x, y: pwLine.y, w: pwLine.w, h: pwLine.h });
     assert(before < 0.9, `original region contains rendered text (black fraction ${before.toFixed(2)})`);
     assert(after > 0.95, `RECEIVED image region is irreversibly blacked out (black fraction ${after.toFixed(2)})`);
   }
 
-  // 11c â€” no synthetic secret appears in any request metadata/bodies.
+  // 11c — no synthetic secret appears in any request metadata/bodies.
   const allWire = JSON.stringify(received);
-  for (const secret of ALL_SECRET_STRINGS) assert(!allWire.includes(secret), `WIRE: "${secret.slice(0, 12)}â€¦" never arrived at the receiver`);
-  for (const token of SECRET_TOKENS) assert(!allWire.includes(token), `WIRE: token "${token.slice(0, 10)}â€¦" never arrived`);
+  for (const secret of ALL_SECRET_STRINGS) assert(!allWire.includes(secret), `WIRE: "${secret.slice(0, 12)}…" never arrived at the receiver`);
+  for (const token of SECRET_TOKENS) assert(!allWire.includes(token), `WIRE: token "${token.slice(0, 10)}…" never arrived`);
 }
 
 // =========================================================== fail-closed scenarios
@@ -486,7 +502,7 @@ async function failClosedScenarios(): Promise<void> {
     worker: fakeWorker({
       inspect: () => {
         inspectAttempts += 1;
-        // BOTH passes claim to see the secret â€” the second pass simulates
+        // BOTH passes claim to see the secret — the second pass simulates
         // redaction that did NOT remove the sensitive content.
         return { status: 'ok', width: 640, height: 200, frameCount: 1, lines: [{ t: SECRETS.password, x: 20, y: 30, w: 300, h: 24 }] };
       },
@@ -517,60 +533,23 @@ async function failClosedScenarios(): Promise<void> {
 // =========================================================== live-server scenarios
 async function liveServerScenarios(): Promise<void> {
   console.log('21. Live server endpoint gates (isolated sandbox store, empty model key)');
-  const portBusy = await new Promise<boolean>((resolve) => {
-    const req = http.get('http://127.0.0.1:3100/api/health', (res) => {
-      res.resume();
-      resolve(true);
-    });
-    req.on('error', () => resolve(false));
-    req.setTimeout(1500, () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
-  if (portBusy) {
-    console.log('  (skipped: port 3100 already in use)');
+  // The model key is EMPTY so a model call can never succeed; the harness isolates the E5 store
+  // in a tempdir and kills the whole server process tree afterwards.
+  const started = await startLiveServer({ prefix: 'spf-visual-e5-', env: { GEMINI_API_KEY: '', GOOGLE_MAPS_API_KEY: '' } });
+  if (started.status === 'skipped') {
+    noteSkip('21. live server endpoint gates', started.reason);
     return;
   }
-
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'spf-visual-e5-'));
-  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server.ts'], {
-    cwd: process.cwd(),
-    stdio: 'ignore',
-    env: {
-      ...process.env,
-      KRISHA_PORT: '3100',
-      KRISHA_SANDBOX_DIR: path.join(sandbox, 'e5store'),
-      KRISHA_FS_ROOTS: path.join(sandbox, 'fsroots'),
-      GEMINI_API_KEY: '',
-      GOOGLE_MAPS_API_KEY: '',
-    },
-    detached: false,
-  });
-  const BASE = 'http://127.0.0.1:3100';
+  if (started.status === 'failed') {
+    assert(false, `spawned server failed to start: ${started.reason}`);
+    if (started.logTail) console.error('  --- server log tail ---\n' + started.logTail);
+    return;
+  }
+  const { baseUrl: BASE, stop } = started.server;
   try {
-    let healthy = false;
-    for (let i = 0; i < 120 && !healthy; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      healthy = await new Promise<boolean>((resolve) => {
-        const req = http.get(`${BASE}/api/health`, (res) => {
-          res.resume();
-          resolve(res.statusCode === 200);
-        });
-        req.on('error', () => resolve(false));
-        req.setTimeout(1000, () => {
-          req.destroy();
-          resolve(false);
-        });
-      });
-    }
-    if (!healthy) {
-      console.log('  (skipped: spawned server did not become healthy in time)');
-      return;
-    }
     assert(true, 'spawned server healthy (isolated KRISHA_SANDBOX_DIR)');
 
-    // 21a â€” direct image-upload attempt (bypassing any client gate): the
+    // 21a — direct image-upload attempt (bypassing any client gate): the
     // SERVER must still inspect and redact the pixels.
     const pwImg = await drawImage([{ text: SECRETS.password, y: 30 }, { text: 'Dashboard overview', y: 90 }], { format: 'jpeg' });
     const res1 = await fetch(`${BASE}/api/vision/analyze`, {
@@ -586,7 +565,7 @@ async function liveServerScenarios(): Promise<void> {
     const dump1 = JSON.stringify(data1);
     assert(!dump1.includes('FAKE-Visual-Pw-951'), 'HTTP response contains NO recognized secret text');
 
-    // 21b â€” clean image -> allow.
+    // 21b — clean image -> allow.
     const cleanImg = await drawImage([{ text: 'System health overview panel', y: 40 }], { format: 'jpeg' });
     const res2 = await fetch(`${BASE}/api/vision/analyze`, {
       method: 'POST',
@@ -599,7 +578,7 @@ async function liveServerScenarios(): Promise<void> {
     const dump2 = JSON.stringify(data2);
     for (const token of SECRET_TOKENS) assert(!dump2.includes(token), 'clean response leaks no synthetic secret');
 
-    // 21c â€” OCR-unavailable-like path: garbage image (undecodable) must BLOCK.
+    // 21c — OCR-unavailable-like path: garbage image (undecodable) must BLOCK.
     const res3 = await fetch(`${BASE}/api/vision/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -609,7 +588,7 @@ async function liveServerScenarios(): Promise<void> {
     assert(data3?.spfBlocked === true, 'undecodable image -> BLOCK at the endpoint');
     assert(String(data3?.reason ?? '').startsWith('spf_blocked:'), 'block reason is SPF-attributed');
 
-    // 21d â€” multi-frame GIF with the secret exclusively on a later frame:
+    // 21d — multi-frame GIF with the secret exclusively on a later frame:
     // the endpoint must BLOCK (later frames ARE inspected).
     const secretFramePng = await drawImage([{ text: SECRETS.otp, y: 40 }]);
     const gif = await composeContainer([cleanImg, secretFramePng, cleanImg], 'gif');
@@ -623,7 +602,7 @@ async function liveServerScenarios(): Promise<void> {
     assert(String(data4?.reason ?? '').includes('multiframe'), `multiframe block reason surfaced (${data4?.reason})`);
     assert(!JSON.stringify(data4).includes('462913'), 'multiframe block response echoes no secret');
 
-    // 21d â€” emergency stop during image inspection (LAST: the server stays stopped).
+    // 21d — emergency stop during image inspection (LAST: the server stays stopped).
     const stopRes = await fetch(`${BASE}/api/safety/stop/activate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -638,13 +617,7 @@ async function liveServerScenarios(): Promise<void> {
     });
     assert(visionDuringStop.status === 423, `image transmission during emergency stop -> HTTP 423 (got ${visionDuringStop.status})`);
   } finally {
-    child.kill();
-    await new Promise((r) => setTimeout(r, 800));
-    try {
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    } catch {
-      /* best-effort cleanup */
-    }
+    await stop();
   }
 }
 
@@ -752,37 +725,48 @@ function leakageChecks(): void {
     ocrLines: 4,
     sanitized: true,
   });
-  for (const secret of ALL_SECRET_STRINGS) assert(!auditDump.includes(secret), `audit metadata never contains "${secret.slice(0, 12)}â€¦"`);
-  for (const token of SECRET_TOKENS) assert(!auditDump.includes(token), `audit metadata never contains token "${token.slice(0, 8)}â€¦"`);
+  for (const secret of ALL_SECRET_STRINGS) assert(!auditDump.includes(secret), `audit metadata never contains "${secret.slice(0, 12)}…"`);
+  for (const token of SECRET_TOKENS) assert(!auditDump.includes(token), `audit metadata never contains token "${token.slice(0, 8)}…"`);
   // Verdict objects carry no OCR text.
   const verdictDump = JSON.stringify({ decision: 'redact', reason: 'visual_redacted:otp', categories: ['otp'], regionsRedacted: 1, ocrLineCount: 2 });
   assert(!verdictDump.includes('462913'), 'verdict metadata carries no recognized text');
 }
 
 // ---------------------------------------------------------------- run
+let realWorker: OcrWorker | null = null;
 try {
   console.log('booting real OCR worker (one-time)...');
-  const realWorker = new OcrWorker();
+  realWorker = new OcrWorker();
   await realWorker.ensureReady(30000);
   console.log('worker ready.\n');
 
   const receiverUrl = await startReceiver();
-  sharedReceiverUrl = receiverUrl;
 
-  await realPipelineScenarios(realWorker);
-  await wireVerification(realWorker, receiverUrl);
-  await failClosedScenarios();
-  await multiFrameScenarios(realWorker, receiverUrl);
-  leakageChecks();
-  await liveServerScenarios();
-
-  realWorker.kill();
-  disposeSharedOcrWorker();
-  sharedReceiver?.close();
+  await realPipelineScenarios(realWorker); // 1-10
+  await wireVerification(realWorker, receiverUrl); // 11
+  await failClosedScenarios(); // 12-20
+  await liveServerScenarios(); // 21
+  leakageChecks(); // 22
+  await multiFrameScenarios(realWorker, receiverUrl); // 23
 } catch (err) {
   failed++;
   failures.push(`harness crashed: ${String((err as Error)?.message || err)}`);
   console.error(err);
+} finally {
+  // Always release the OCR worker (a separate OS process) and the receiver, even after a crash.
+  try {
+    realWorker?.kill();
+  } catch {
+    /* already gone */
+  }
+  try {
+    disposeSharedOcrWorker();
+  } catch {
+    /* already disposed */
+  }
+  const receiver = sharedReceiver as http.Server | null;
+  receiver?.closeAllConnections();
+  receiver?.close();
 }
 
 try {
@@ -791,10 +775,19 @@ try {
   /* best-effort cleanup */
 }
 
-console.log(`\nSPF VISUAL results: ${passed} passed, ${failed} failed`);
+if (skippedSections.length > 0) {
+  console.warn('\nSKIPPED SECTIONS (NOT verified in this run):');
+  for (const s of skippedSections) console.warn(' - ' + s);
+  if (process.env.SPF_REQUIRE_LIVE === '1') {
+    failed++;
+    failures.push('live-server section skipped while SPF_REQUIRE_LIVE=1');
+  }
+}
+
+console.log(`\nSPF VISUAL results: ${passed} passed, ${failed} failed${skippedSections.length ? `, ${skippedSections.length} section(s) SKIPPED` : ''}`);
 if (failed > 0) {
   console.error('FAILURES:');
   for (const f of failures) console.error(' - ' + f);
   process.exit(1);
 }
-console.log('SPF VISUAL TESTS: ALL GREEN');
+console.log(skippedSections.length ? 'SPF VISUAL TESTS: GREEN, BUT SOME SECTIONS WERE SKIPPED (see above)' : 'SPF VISUAL TESTS: ALL GREEN');

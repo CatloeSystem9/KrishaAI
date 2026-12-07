@@ -15,6 +15,11 @@ import { spawn } from 'node:child_process';
 import { OcrWorker, inspectImageForTransmission, disposeSharedOcrWorker } from '../src/agent/spf/visualInspection';
 import { scanText } from '../src/agent/spf/detectors';
 
+if (process.platform !== 'win32') {
+  console.error('SPF visual performance measurement needs Windows (PowerShell, System.Drawing, Windows.Media.Ocr).');
+  process.exit(2);
+}
+
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'spf-visual-perf-'));
 const DRAW_SCRIPT = path.join(TMP_DIR, 'draw.ps1');
 
@@ -49,7 +54,9 @@ function draw(items: Array<{ text: string; x?: number; y: number; size?: number 
     });
     let out = '';
     proc.stdout!.on('data', (d: Buffer) => (out += String(d)));
-    proc.on('exit', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error('draw ' + code))));
+    proc.on('error', (e) => reject(new Error(`could not start powershell.exe: ${e.message}`)));
+    // 'close', not 'exit': 'exit' can fire before stdout is drained and truncate the base64 image.
+    proc.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error('draw ' + code))));
   });
 }
 
@@ -65,6 +72,8 @@ function report(label: string, times: number[]): void {
   );
 }
 
+let workerRef: OcrWorker | null = null;
+
 async function main(): Promise<void> {
   const memBefore = process.memoryUsage();
 
@@ -72,6 +81,7 @@ async function main(): Promise<void> {
 
   // 1. OCR worker initialization (cold boot).
   const worker = new OcrWorker();
+  workerRef = worker;
   const initStart = Date.now();
   await worker.ensureReady(30000);
   const initMs = Date.now() - initStart;
@@ -161,9 +171,20 @@ async function main(): Promise<void> {
   console.log('\n--- totals ---');
   console.log(`heap: before=${(memBefore.heapUsed / 1024 / 1024).toFixed(1)}MB after=${(memAfter.heapUsed / 1024 / 1024).toFixed(1)}MB delta=${((memAfter.heapUsed - memBefore.heapUsed) / 1024 / 1024).toFixed(1)}MB`);
   console.log('(the OCR worker is a separate OS process; its memory is bounded by the 8192px image cap and one in-flight op)');
+}
 
-  worker.kill();
-  disposeSharedOcrWorker();
+/** Runs on success AND failure: the OCR worker is a separate OS process and TMP_DIR holds scripts. */
+function cleanup(): void {
+  try {
+    workerRef?.kill();
+  } catch {
+    /* already gone */
+  }
+  try {
+    disposeSharedOcrWorker();
+  } catch {
+    /* already disposed */
+  }
   try {
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   } catch {
@@ -171,7 +192,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('PERF FAILED:', err);
-  process.exit(1);
-});
+main()
+  .catch((err) => {
+    console.error('PERF FAILED:', err);
+    process.exitCode = 1;
+  })
+  .finally(cleanup);
