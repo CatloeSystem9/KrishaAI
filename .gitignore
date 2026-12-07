@@ -9,3 +9,6 @@ coverage/
 !.env.example
 # Runtime audit logs
 C:/ProgramData/Krisha/sandbox/audit/
+# Scratch / cache output (already committed before this branch; new output excluded going forward)
+.audit-tmp/
+.gmp_cache/
