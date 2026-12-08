@@ -16,6 +16,7 @@
  * ---------------------------------------------------------------------------
  */
 import { parseCalculatorGoal } from './calculatorRecipe';
+import { stripVocativePrefix } from '../vocative';
 
 export interface ScreenGoalMatch {
   /** The application the request is about, when it names one. */
@@ -91,7 +92,10 @@ function isAppName(name: string): boolean {
  */
 export function matchScreenGoal(goal: string): ScreenGoalMatch | null {
   if (typeof goal !== 'string') return null;
-  const text = goal.trim();
+  // A leading vocative ("krisha, please open calculator and do 1+1") is an
+  // address, not part of the request: strip it before matching, otherwise the
+  // request is missed and answered as small talk instead of being carried out.
+  const text = stripVocativePrefix(goal);
   if (text.length < 8 || text.length > 300) return null;
 
   // A built-in routine that fully covers the request wins outright.

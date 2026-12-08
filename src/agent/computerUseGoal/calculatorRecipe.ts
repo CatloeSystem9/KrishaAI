@@ -37,6 +37,7 @@ import type {
   Verifier,
   VerifyResult,
 } from './computerUseTypes';
+import { stripVocativePrefix } from '../vocative';
 
 /* ------------------------------ Goal parsing ---------------------------- */
 
@@ -47,7 +48,6 @@ const JOIN = String.raw`(?:\s*,\s*|\s+)(?:(?:and\s+then|and|then|to)\s+)?`;
 const VERB = String.raw`(?:(?:do|calculate|compute|solve|evaluate|work\s+out|find|type|enter|put\s+in|press|what(?:'s|\s+is))\s+)?`;
 const NOUN = String.raw`(?:(?:the\s+)?(?:sum|result|answer|value)\s+of\s+)?`;
 const TAIL = String.raw`(?:\s+(?:in\s+it|there|for\s+me|please))*\s*[.?!]*`;
-
 const GOAL_PATTERNS: RegExp[] = [
   new RegExp(`^${LEAD}${OPEN}${JOIN}${VERB}${NOUN}${EXPR}${TAIL}$`),
   new RegExp(
@@ -57,7 +57,9 @@ const GOAL_PATTERNS: RegExp[] = [
 ];
 
 function normalizeGoal(goal: string): string {
-  let g = goal.toLowerCase().normalize('NFKC');
+  // A leading vocative ("krisha, open calculator and do 1+1") is an address,
+  // not part of the request.
+  let g = stripVocativePrefix(goal).toLowerCase().normalize('NFKC');
   g = g.replace(/[×✕✖]/g, '*').replace(/[÷]/g, '/').replace(/[−–—]/g, '-');
   g = g
     .replace(/\bmultiplied\s+by\b/g, ' * ')

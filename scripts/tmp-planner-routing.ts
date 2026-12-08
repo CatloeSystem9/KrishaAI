@@ -23,6 +23,10 @@ const CASES: [string, string[]][] = [
   ['calculate 12 * 7 in calculator', ['computer.achieve']],
   ['open calculator and then type 1+1', ['computer.achieve']],
   ['open notepad and type hello', ['computer.achieve']],
+  // a vocative addresses Krisha - it must not change what the request is
+  ['krisha, please open calculator and do 27*64 on it', ['computer.achieve']],
+  ['hey krisha, open calculator and do 1+1', ['computer.achieve']],
+  ['krisha can you please open calculator and do 27*64 on it', ['computer.achieve']],
   // everything else keeps its old route
   ['open notepad', ['app.launch']],
   ['search for cats in chrome', ['web.search_website']],

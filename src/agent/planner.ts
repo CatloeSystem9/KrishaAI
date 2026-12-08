@@ -15,6 +15,7 @@ import { isLocationIntent } from '../utils/locationService';
 import { isKnownKey, isKnownModifier } from './computer/keyboardTypes';
 import { looksLikeReminderRequest } from './reminders/reminderParser';
 import { matchScreenGoal } from './computerUseGoal/screenGoalDetection';
+import { stripVocativePrefix } from './vocative';
 
 export const REPORT_CLAUSE_RE =
   /\b(?:tell\s+me|report|summarize|let\s+me\s+know|what\s+(?:is|was)\s+the\s+result|the\s+result)\b/i;
@@ -828,7 +829,10 @@ const CALC_ON_SCREEN_RE =
 const REPORT_ONLY_RE = /^(?:tell|report|summari[sz]e|let\s+me\s+know|show\s+me\s+the\s+result)\b/i;
 
 export function classifyComputerAchieveIntent(clause: string): StepClassification | null {
-  const text = clause.trim();
+  // A vocative ("krisha, please open calculator and do 1+1") is addressed TO
+  // Krisha, not part of the request: strip it, so the request is recognised
+  // and the goal handed to the goal runner is the request itself.
+  const text = stripVocativePrefix(clause);
   if (!text) return null;
 
   const openAct = OPEN_AND_ACT_RE.exec(text);
