@@ -94,8 +94,8 @@ export class BrowserCaptureSource implements CaptureSource {
     return this.video;
   }
 
-  async capture(): Promise<CapturedFrame> {
-    const stream = await this.ensureStream();
+  /** Build one frame from a stream that is already running. */
+  private async frameFrom(stream: MediaStream): Promise<CapturedFrame> {
     const video = await this.ensureVideo(stream);
 
     const track = stream.getVideoTracks()[0];
@@ -132,6 +132,35 @@ export class BrowserCaptureSource implements CaptureSource {
       dataUrl,
       capturedAt: Date.now(),
     };
+  }
+
+  async capture(): Promise<CapturedFrame> {
+    const stream = await this.ensureStream();
+    return await this.frameFrom(stream);
+  }
+
+  /**
+   * Capture from a screen that is ALREADY shared — it NEVER opens the
+   * browser's native "choose what to share" picker.
+   *
+   * `getDisplayMedia()` opens a MODAL picker that only a human can dismiss,
+   * and while it is open the promise does not simply fail — it never settles.
+   * A background task that calls it therefore hangs until its step timeout
+   * fires, and the picker steals the focus, so the very next keystroke of
+   * the task lands in the picker instead of the app it is about.
+   *
+   * This variant returns null when no screen is shared yet, so a caller can
+   * keep working on local text (UI Automation) instead of blocking the
+   * desktop. A screen that IS shared is used without any prompt.
+   */
+  async captureIfShared(): Promise<CapturedFrame | null> {
+    const stream = this.stream;
+    if (!stream || !stream.getVideoTracks().some((t) => t.readyState === 'live')) return null;
+    try {
+      return await this.frameFrom(stream);
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -26,6 +26,7 @@ import {
 import { parseOpenAppGoal, openAppRecipe } from './openAppRecipe';
 import { achieveGoal, matchRecipe } from './achieve';
 import { createComputerAchieveTool } from './computerAchieveTool';
+import { createKrishaDriver } from './krishaDriver';
 import { FakeClock, SimDesktop, type SimOptions } from './simDesktop';
 
 let passed = 0;
@@ -557,6 +558,42 @@ await t('an UNVERIFIED success is never reported as success', async () => {
   assert.equal(res.output.verified, false);
   assert.match(res.error, /could not confirm/i, 'the report must say plainly that it could not confirm');
   assert.doesNotMatch(res.error, /computed 1\+1/, "the model's own success claim must not be repeated");
+});
+
+/* ======================= 8b. the real driver: a capture cannot hang ==== */
+console.log('--- real driver ---');
+await t('the driver: a capture that never answers cannot hang observe()', async () => {
+  // The screen-capture picker (getDisplayMedia) does not fail when nobody
+  // answers it - its promise never settles. A hanging observe() would run
+  // past the goal budget (which is only checked BETWEEN steps) and the whole
+  // task would die on the agent-core step timeout instead of finishing.
+  const driver = createKrishaDriver({
+    mouse: {} as any,
+    keyboard: {} as any,
+    capture: () => new Promise<never>(() => {}), // never settles
+    screenBounds: async () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    uia: async () => ({ title: 'Calculator', app: 'ApplicationFrameHost', elements: [{ id: 'CalculatorResults', name: 'Display is 0' }] }),
+    captureTimeoutMs: 60,
+  });
+  const started = Date.now();
+  const obs = await driver.observe();
+  assert.ok(Date.now() - started < 2000, 'observe() must not hang on a capture that never answers');
+  assert.equal(obs.activeWindow?.title, 'Calculator');
+  assert.equal(obs.image, undefined, 'a timed-out capture is simply "no image this step"');
+  assert.match(String(obs.visibleText), /Display is 0/, 'the local text must still be there');
+});
+await t('the driver: a capture that rejects is "no image", not a crash', async () => {
+  const driver = createKrishaDriver({
+    mouse: {} as any,
+    keyboard: {} as any,
+    capture: async () => { throw new Error('the share prompt was never answered'); },
+    screenBounds: async () => null,
+    uia: async () => ({ title: 'Krisha', app: 'msedge', elements: [] }),
+    captureTimeoutMs: 60,
+  });
+  const obs = await driver.observe();
+  assert.equal(obs.image, undefined);
+  assert.equal(obs.activeWindow?.title, 'Krisha');
 });
 
 /* ============================ 9. pure units ============================= */

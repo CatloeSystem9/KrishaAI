@@ -577,10 +577,17 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   const computerAchieveDriver = createKrishaDriver({
     mouse: computerControl,
     keyboard: keyboardControl,
-    // Local capture only — the capture source never calls a model.
+    // The goal runner must NEVER open the browser's native screen-share
+    // picker: that picker is modal, only a human can dismiss it, it steals
+    // the focus (the task's next keystroke would land in it) and its promise
+    // does not settle until someone answers — the run would hang until its
+    // step timeout. A goal run therefore uses a screen that is ALREADY
+    // shared and otherwise works on UI Automation text alone (the
+    // deterministic recipes verify everything through UIA, so they need no
+    // image at all).
     capture: async () => {
       try {
-        return await captureSource.capture();
+        return await captureSource.captureIfShared();
       } catch {
         return null; // no shared screen: the run continues on text alone
       }

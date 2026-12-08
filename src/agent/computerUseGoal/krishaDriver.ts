@@ -40,6 +40,37 @@ export interface KrishaDriverDeps {
   screenBounds: ScreenBoundsReader;
   /** Foreground-window UI Automation reader (server route). */
   uia?: () => Promise<UiaSnapshot | null>;
+  /** How long a capture may take before it counts as "no image" (ms). */
+  captureTimeoutMs?: number;
+}
+
+/**
+ * How long one capture may take. A capture that never settles is FATAL: the
+ * runner checks its budget only BETWEEN steps, so a hanging observe() would
+ * run past the goal budget and die on the agent-core step timeout instead of
+ * finishing. A capture that does not answer in time is treated as "no image
+ * this step" — the run continues on UI Automation text alone.
+ */
+const CAPTURE_TIMEOUT_MS = 5_000;
+
+/**
+ * Resolve to the value, or to null when the promise does not settle in time.
+ * Never rejects: a late rejection must not become an unhandled rejection.
+ */
+function settleOrNull<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise<T | null>((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    );
+  });
 }
 
 /**
@@ -55,6 +86,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const { mouse, keyboard, capture, screenBounds } = deps;
   const readUia = deps.uia ?? (() => readUiaSnapshot());
+  const captureTimeoutMs = deps.captureTimeoutMs ?? CAPTURE_TIMEOUT_MS;
 
   let bounds: ScreenBounds | null = null;
   let frame: { dataUrl: string; at: number } | null = null;
@@ -73,14 +105,11 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const currentFrame = async (): Promise<string | undefined> => {
     const now = Date.now();
     if (frame && now - frame.at < FRAME_TTL_MS) return frame.dataUrl;
-    try {
-      const captured = await capture();
-      if (!captured?.dataUrl) return undefined;
-      frame = { dataUrl: captured.dataUrl, at: now };
-      return frame.dataUrl;
-    } catch {
-      return undefined;
-    }
+    // Bounded: a capture that never answers must not hang the whole run.
+    const captured = await settleOrNull(capture(), captureTimeoutMs);
+    if (!captured?.dataUrl) return undefined;
+    frame = { dataUrl: captured.dataUrl, at: now };
+    return frame.dataUrl;
   };
 
   /**
