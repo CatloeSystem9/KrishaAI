@@ -245,6 +245,8 @@ export interface RunResult {
   steps: StepRecord[];
   stats: RunStats;
   finalWindow?: string;
+  /** Per-step phase timings (start/end ms, relative to run start), for speed audits. */
+  stepTimings?: Array<{ step: number; phase: string; startMs: number; endMs: number; durationMs: number }>;
 }
 
 export type RunEvent =

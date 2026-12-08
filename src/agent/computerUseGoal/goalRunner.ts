@@ -67,7 +67,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxActionErrors: 3,
   maxPolicyBlocks: 3,
   settlePollMs: 150,
-  settleStableMs: 300,
+  settleStableMs: 150,
   settleTimeoutMs: 3_000,
   maxTypedChars: 500,
 };
@@ -181,6 +181,17 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
   let usingDeclaredCriteria = false;
   let initialObs: Observation | null = null;
   let obs: Observation | null = null;
+  /** Per-step phase timings (start/end ms relative to run start). */
+  const stepTimings: Array<{ step: number; phase: string; startMs: number; endMs: number; durationMs: number }> = [];
+  const stepNo = () => steps.length + 1;
+  const timePhase = async <T>(phase: string, fn: () => Promise<T>): Promise<T> => {
+    const n = stepNo();
+    const startMs = clock.now() - startedAt;
+    const v = await fn();
+    const endMs = clock.now() - startedAt;
+    stepTimings.push({ step: n, phase, startMs, endMs, durationMs: endMs - startMs });
+    return v;
+  };
   /** Was the goal already satisfied before any action? null = not evaluated yet. */
   let initiallySatisfied: boolean | null = null;
   /** Has the goal check been seen FAILING since the run started acting? */
@@ -231,6 +242,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       steps,
       stats: { ...stats },
       finalWindow: obs?.activeWindow?.title,
+      stepTimings,
     };
   };
 
@@ -340,15 +352,15 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
     return finish('success', '', { method, detail }, text);
   };
 
-  try {
-    throwIfStopped();
     try {
-      obs = materialize(await driver.observe());
-    } catch (e: any) {
-      // An abort during the first observation is an ABORT (the safety stop or
-      // the operator cancelled), never a generic failure.
-      if (e instanceof AbortedError) throw e;
-      return finish('failed', `I could not capture the screen (${String(e?.message || e)})`);
+      throwIfStopped();
+      try {
+        obs = await timePhase('observe', async () => materialize(await driver.observe()));
+      } catch (e: any) {
+        // An abort during the first observation is an ABORT (the safety stop or
+        // the operator cancelled), never a generic failure.
+        if (e instanceof AbortedError) throw e;
+        return finish('failed', `I could not capture the screen (${String(e?.message || e)})`);
     }
     initialObs = obs;
 
@@ -360,10 +372,10 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       if (verifiers.length > 0) {
         if (initiallySatisfied === null && stats.actions === 0) {
           // Remember whether the goal already looked satisfied before we touched anything.
-          initiallySatisfied = (await runVerifiers(cur)).every((r) => r.ok);
+          initiallySatisfied = (await timePhase('verify', async () => runVerifiers(cur))).every((r) => r.ok);
         }
         if (!requireAction || stats.actions > 0) {
-          const rs = await runVerifiers(cur);
+          const rs = await timePhase('verify', async () => runVerifiers(cur));
           const passes = rs.every((r) => r.ok);
           if (!passes) sawUnsatisfied = true;
           if (passes && (!requireAction || !initiallySatisfied || sawUnsatisfied)) return successFromVerifiers(rs);
@@ -395,7 +407,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       let decision: Decision;
       try {
         if (decider.usesModel) stats.modelCalls++;
-        decision = await decider.decide(ctx, opts.signal);
+        decision = await timePhase('decide', async () => decider.decide(ctx, opts.signal));
       } catch (e: any) {
         if (e instanceof AbortedError || opts.signal?.aborted) throw new AbortedError();
         // The model-call budget ran out: that is a budget, not a bad decision.
@@ -439,7 +451,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
         }
 
         if (verifiers.length > 0) {
-          const rs = await runVerifiers(cur);
+          const rs = await timePhase('verify', async () => runVerifiers(cur));
           const passes = rs.every((x) => x.ok);
           if (!passes) sawUnsatisfied = true;
           if (passes && (!requireAction || !initiallySatisfied || sawUnsatisfied)) return successFromVerifiers(rs);
@@ -486,7 +498,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
           pendingLook = true;
           steps.push({ n: steps.length + 1, kind: 'rejected-done', reason: 'awaiting a second look', at: clock.now() });
           notes.push('Look at the screen again. Answer done a second time ONLY if the goal is clearly achieved; otherwise keep acting.');
-          obs = materialize(await driver.observe());
+          obs = await timePhase('observe', async () => materialize(await driver.observe()));
           continue;
         }
         return finish(
@@ -546,8 +558,8 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
         if (target) {
           try {
             await driver.perform({ type: 'focus', title: target });
-            await clock.sleep(300, opts.signal);
-            working = materialize(await driver.observe());
+            await clock.sleep(150, opts.signal);
+            working = await timePhase('observe', async () => materialize(await driver.observe()));
             obs = working;
             guard = windowGuard(action, working, decision.intoWindow);
           } catch (e: any) {
@@ -583,7 +595,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       // Perform it.
       const before = working;
       try {
-        await execute(action);
+        await timePhase('act', async () => execute(action));
       } catch (e: any) {
         if (e instanceof AbortedError) throw e;
         actionErrors++;
@@ -597,7 +609,9 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       stats.actions++;
 
       // Re-observe after the screen settles.
-      const after = action.type === 'wait' ? materialize(await driver.observe()) : await settle();
+      const after = action.type === 'wait'
+        ? await timePhase('observe', async () => materialize(await driver.observe()))
+        : await timePhase('settle', async () => settle());
       obs = after;
       if (after.visibleText !== undefined) {
         postActionTexts.push(after.visibleText.slice(0, 8000));

@@ -149,6 +149,20 @@ await t('display that updates late (900 ms lag) is handled', async () => {
   const r = await achieve('Open Calculator and do 1+1', w);
   assert.equal(r.status, 'success', r.message);
 });
+await t('77*88 completes under 2 s (clock time) with 0 model calls', async () => {
+  const w = world();
+  const t0 = w.clock.now();
+  const r = await achieve('Open Calculator and do 77*88', w);
+  const elapsed = w.clock.now() - t0;
+  assert.equal(r.status, 'success', r.message);
+  assert.equal(r.verified, true);
+  assert.equal(r.stats.modelCalls, 0, 'deterministic recipe needs no model call');
+  assert.equal(w.sim.calc.display, '6,776', '77 * 88 = 6776');
+  assert.ok(elapsed < 2000, `took ${elapsed} ms, expected under 2000 ms`);
+  assert.ok(r.stepTimings && r.stepTimings.length > 0, 'step timings should be logged');
+  const total = r.stepTimings!.reduce((sum, s) => sum + s.durationMs, 0);
+  assert.ok(total <= elapsed, `step timings (${total} ms) should not exceed elapsed (${elapsed} ms)`);
+});
 await t('a window steals focus: she refocuses Calculator and NOTHING is typed elsewhere', async () => {
   const w = world({ stealFocus: 'once' });
   const r = await achieve('Open Calculator and do 1+1', w);

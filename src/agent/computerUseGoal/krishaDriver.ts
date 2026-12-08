@@ -42,6 +42,8 @@ export interface KrishaDriverDeps {
   uia?: () => Promise<UiaSnapshot | null>;
   /** How long a capture may take before it counts as "no image" (ms). */
   captureTimeoutMs?: number;
+  /** Optional callback for per-phase timing (start/end ms, Date.now() base). */
+  onTiming?: (phase: string, startMs: number, endMs: number) => void;
 }
 
 /**
@@ -87,6 +89,17 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const { mouse, keyboard, capture, screenBounds } = deps;
   const readUia = deps.uia ?? (() => readUiaSnapshot());
   const captureTimeoutMs = deps.captureTimeoutMs ?? CAPTURE_TIMEOUT_MS;
+  const onTiming = deps.onTiming;
+
+  const timed = async <T>(phase: string, fn: () => Promise<T>): Promise<T> => {
+    if (!onTiming) return await fn();
+    const startMs = Date.now();
+    try {
+      return await fn();
+    } finally {
+      onTiming(phase, startMs, Date.now());
+    }
+  };
 
   let bounds: ScreenBounds | null = null;
   let frame: { dataUrl: string; at: number } | null = null;
@@ -106,10 +119,12 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
     const now = Date.now();
     if (frame && now - frame.at < FRAME_TTL_MS) return frame.dataUrl;
     // Bounded: a capture that never answers must not hang the whole run.
-    const captured = await settleOrNull(capture(), captureTimeoutMs);
-    if (!captured?.dataUrl) return undefined;
-    frame = { dataUrl: captured.dataUrl, at: now };
-    return frame.dataUrl;
+    return await timed('capture', async () => {
+      const captured = await settleOrNull(capture(), captureTimeoutMs);
+      if (!captured?.dataUrl) return undefined;
+      frame = { dataUrl: captured.dataUrl, at: now };
+      return frame.dataUrl;
+    });
   };
 
   /**
@@ -146,10 +161,11 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
    * there.
    */
   const launchApp = async (app: string): Promise<void> => {
-    const name = app.trim();
+    return await timed('launch', async () => {
+      const name = app.trim();
     for (let attempt = 0; attempt < 4; attempt++) {
       await keyboard.pressKey('win', { verify: false });
-      await sleep(700);
+      await sleep(300);
       const snapshot = await readForeground();
       if (snapshot === null) {
         throw new Error('the screen could not be read, so the app name was not typed anywhere');
@@ -164,20 +180,21 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
           `the Start-menu search did not open (the focused window is "${title || 'not readable'}"), so the app name was not typed anywhere`
         );
       }
-      await sleep(400);
+      await sleep(200);
     }
     await keyboard.type(name, { verify: false });
-    await sleep(1000);
+    await sleep(400);
     await keyboard.pressKey('enter', { verify: false });
     // The search UI can stay on top for a moment after Enter. If it does, it
     // is still the focused window, and the next keystrokes would go into the
     // search box instead of the app that was just opened.
-    await sleep(1200);
+    await sleep(500);
     const after = await readForeground();
     if (after && /search/i.test(after.title)) {
       await keyboard.pressKey('escape', { verify: false });
-      await sleep(400);
+      await sleep(200);
     }
+    });
   };
 
   return {
@@ -199,22 +216,26 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
     },
 
     async observe(): Promise<RawObservation> {
-      const snapshot = await readForeground();
-      const boundsNow = await currentBounds();
-      const image = await currentFrame();
-      const observation: RawObservation = {};
-      if (snapshot && snapshot.title) {
-        observation.activeWindow = { title: snapshot.title, app: snapshot.app || undefined };
-      }
-      const text = visibleTextOf(snapshot);
-      if (text !== undefined) observation.visibleText = text;
-      if (image) observation.image = image;
-      if (boundsNow) observation.screen = { width: boundsNow.width, height: boundsNow.height };
-      return observation;
+      return await timed('observe', async () => {
+        const snapshot = await readForeground();
+        const boundsNow = await currentBounds();
+        const image = await currentFrame();
+        const observation: RawObservation = {};
+        if (snapshot && snapshot.title) {
+          observation.activeWindow = { title: snapshot.title, app: snapshot.app || undefined };
+        }
+        const text = visibleTextOf(snapshot);
+        if (text !== undefined) observation.visibleText = text;
+        if (image) observation.image = image;
+        if (boundsNow) observation.screen = { width: boundsNow.width, height: boundsNow.height };
+        return observation;
+      });
     },
 
     async perform(action: Action): Promise<void> {
-      switch (action.type) {
+      const phase = `action:${action.type}`;
+      await timed(phase, async () => {
+        switch (action.type) {
         case 'click': {
           const kind: ClickKind = action.double ? 'double' : action.button === 'right' ? 'right' : 'left';
           // verify:false — the runner verifies by re-observing after the screen
@@ -264,10 +285,12 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         default:
           throw new Error(`unsupported action ${(action as Action).type}`);
       }
+    });
     },
 
     async readElementText(query: ElementQuery): Promise<string | null> {
-      const snapshot = await readForeground();
+      return await timed('readElement', async () => {
+        const snapshot = await readForeground();
       if (!snapshot) return null;
       if (query.automationId) {
         const byId = snapshot.elements.find((e) => e.id === query.automationId);
@@ -284,6 +307,7 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         if (byRole) return byRole.name || null;
       }
       return null;
+      });
     },
   };
 }
