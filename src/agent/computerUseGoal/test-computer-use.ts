@@ -109,6 +109,24 @@ await t('many phrasings work and each is verified against the right answer', asy
     assert.equal(r.stats.modelCalls, 0);
   }
 });
+await t('the REAL request ("krisha, please open calculator and do 27*64 on it") is CARRIED OUT, not chatted about', async () => {
+  // The reported failure: the request arrived with a vocative and an "on it"
+  // tail, so no recipe matched and the request fell through to the chat flow,
+  // where Krisha ANSWERED "I'm opening the calculator right now" without
+  // touching the screen. It must now reach the deterministic recipe.
+  const w = world();
+  const goal = 'krisha, please open calculator and do 27*64 on it';
+  const plan = matchRecipe(goal, w.sim.caps);
+  assert.ok(plan, 'the calculator recipe must match the real request');
+  assert.equal(plan.recipeId, 'calculator');
+  const r = await achieve(goal, w);
+  assert.equal(r.status, 'success', r.message);
+  assert.equal(r.route, 'recipe');
+  assert.equal(r.stats.modelCalls, 0, 'the deterministic recipe needs no model call');
+  assert.equal(r.verified, true);
+  assert.equal(w.sim.calc.display, '1,728');
+  assert.ok(w.sim.log.some((a) => a.type === 'type' && a.text === '27*64'));
+});
 await t('operator precedence: Standard-mode left-to-right result is accepted and labelled', async () => {
   const w = world();
   const r = await achieve('open calculator and do 2+3*4', w);
@@ -547,10 +565,21 @@ await t('calculator goal parsing: full-coverage only', () => {
   const ok: [string, string][] = [
     ['Open Calculator and do 1+1', '1+1'], ['open the calculator, then calculate 12 times 7', '12*7'], ['calc 100/4', '100/4'],
     ['What is 9 minus 4 in the calculator?', '9-4'], ['calculate 3 × 4 using calculator', '3*4'], ['use the calculator to work out 8 divided by 2', '8/2'],
+    // A trailing phrase that still points at the SAME app is part of the
+    // request, so the recipe still covers it completely.
+    ['open calculator and do 27*64 on it', '27*64'], ['open calculator and do 1+1 there', '1+1'],
+    ['open calculator and do 1+1 on the calculator', '1+1'], ['open calculator and do 1+1 for me', '1+1'],
+    // A vocative is an address, not part of the request.
+    ['krisha, please open calculator and do 27*64 on it', '27*64'], ['hey krisha, open calculator and do 1+1', '1+1'],
+    ['krisha can you please open calculator and do 27*64 on it', '27*64'],
   ];
   for (const [g, e] of ok) assert.equal(parseCalculatorGoal(g)?.expression, e, g);
   for (const g of ['open calculator', 'open calculator and do 1+1 and then open notepad', 'what is 1+1', 'open calculator and do 5', 'open calculator and do -5+3', 'open calculator and do (1+2)*3',
-    'open calculator and do 1+1 then email me', 'x'.repeat(400), '', 'calculate 1234567890123+1 in calculator']) assert.equal(parseCalculatorGoal(g), null, g);
+    'open calculator and do 1+1 then email me', 'x'.repeat(400), '', 'calculate 1234567890123+1 in calculator',
+    // The tail must point at the calculator, not at something else.
+    'open calculator and do 1+1 on the desktop', 'open calculator and do 1+1 on the spreadsheet',
+    // A word that merely STARTS with "krisha" is not a vocative.
+    'krishana open calculator and do 1+1']) assert.equal(parseCalculatorGoal(g), null, g);
 });
 await t('evaluation: Standard (left-to-right) vs Scientific (precedence); display parsing', () => {
   const tk = (s: string) => s.match(/\d+(?:\.\d+)?|[-+*/]/g)!;

@@ -47,7 +47,15 @@ const OPEN = String.raw`(?:open|launch|start|run|use)\s+(?:the\s+)?calc(?:ulator
 const JOIN = String.raw`(?:\s*,\s*|\s+)(?:(?:and\s+then|and|then|to)\s+)?`;
 const VERB = String.raw`(?:(?:do|calculate|compute|solve|evaluate|work\s+out|find|type|enter|put\s+in|press|what(?:'s|\s+is))\s+)?`;
 const NOUN = String.raw`(?:(?:the\s+)?(?:sum|result|answer|value)\s+of\s+)?`;
-const TAIL = String.raw`(?:\s+(?:in\s+it|there|for\s+me|please))*\s*[.?!]*`;
+/**
+ * Trailing words that still point at the SAME app ("... on it", "... there",
+ * "... on the calculator"). They are part of the request, not a second task, so
+ * the recipe still covers the goal completely. A trailing phrase that names
+ * ANOTHER app or another task ("... and then open notepad") still does NOT
+ * match, so a compound goal is never half-done.
+ */
+const APP_TAIL = String.raw`(?:it|there|calc(?:ulator)?(?:\s+app)?|the\s+calc(?:ulator)?(?:\s+app)?)`;
+const TAIL = String.raw`(?:\s+(?:(?:in|on)\s+${APP_TAIL}|there|for\s+me|please))*\s*[.?!]*`;
 const GOAL_PATTERNS: RegExp[] = [
   new RegExp(`^${LEAD}${OPEN}${JOIN}${VERB}${NOUN}${EXPR}${TAIL}$`),
   new RegExp(
