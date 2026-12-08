@@ -518,6 +518,28 @@ await t('computer.achieve: success -> ok; failure -> fail with the honest messag
   const [t3] = createComputerAchieveTool({ driver: world().sim.driver, getSignal: () => ac.signal } as any);
   assert.match(((await t3.execute({ goal: 'open notepad' }, {} as any)) as any).error, /stopped/);
 });
+await t('an UNVERIFIED success is never reported as success', async () => {
+  // A driver that cannot read the screen text: no recipe can verify, so the
+  // runner falls back to the model's "done" claim and a second look. The
+  // runner ends with status 'success' but verified=false - that is NOT a
+  // success, and Krisha must say she could not confirm it.
+  const w = world({ noText: true });
+  const claim = 'Done - I opened Calculator and computed 1+1';
+  const decisions = [
+    { kind: 'act', action: { type: 'wait', ms: 10 } },
+    { kind: 'done', summary: claim },
+    { kind: 'done', summary: claim },
+  ];
+  let i = 0;
+  const visionCall = async () => JSON.stringify(decisions[Math.min(i++, decisions.length - 1)]);
+  const [tool] = createComputerAchieveTool({ driver: w.sim.driver, clock: w.clock, visionCall } as any);
+  const res: any = await tool.execute({ goal: 'Open Calculator and do 1+1' }, {} as any);
+  assert.equal(res.success, false, 'an unverified run must never be reported as a success');
+  assert.equal(res.errorKind, 'verification_failed');
+  assert.equal(res.output.verified, false);
+  assert.match(res.error, /could not confirm/i, 'the report must say plainly that it could not confirm');
+  assert.doesNotMatch(res.error, /computed 1\+1/, "the model's own success claim must not be repeated");
+});
 
 /* ============================ 9. pure units ============================= */
 console.log('--- units ---');

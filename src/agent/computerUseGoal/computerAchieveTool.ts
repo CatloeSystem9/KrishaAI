@@ -72,7 +72,15 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
         } catch (err: any) {
           return fail(`Screen control failed: ${String(err?.message || err)}`, { errorKind: 'execution_error', retryable: false });
         }
-        if (result.status === 'success') {
+        // Success is reported ONLY when the runner VERIFIED the result on the
+        // screen. The runner can legitimately end with status 'success' and
+        // verified=false - a model "done" claim that no independent check could
+        // confirm, because the screen text was unreadable and it fell back to a
+        // second look. That is NOT a success: Krisha must say plainly that she
+        // could not confirm it, and the Agent Core must not mark the step
+        // completed - it would report 'pass' and even learn a reusable skill
+        // from an unverified run.
+        if (result.status === 'success' && result.verified) {
           return ok({
             output: {
               // The spoken/shown answer is result.message — the runner's own
@@ -87,6 +95,20 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
               modelCalls: result.stats.modelCalls,
               finalWindow: result.finalWindow,
             },
+          });
+        }
+        if (result.status === 'success') {
+          // Unverified. The runner's own message can start with the MODEL's
+          // "Done ..." summary, so it is NOT reused as the report: Krisha says
+          // plainly that she could not confirm the result.
+          const unverified =
+            `I could not confirm that "${goal}" was completed. ` +
+            `I ${result.stats.actions} action${result.stats.actions === 1 ? '' : 's'} on the screen, ` +
+            'but no independent check confirmed the result, so I am not going to claim it worked.';
+          return fail(unverified, {
+            errorKind: 'verification_failed',
+            retryable: false,
+            output: { summary: unverified, message: unverified, verified: false, route: result.route, modelCalls: result.stats.modelCalls },
           });
         }
         // A non-success is a FAILURE, never a silent success: the honest
