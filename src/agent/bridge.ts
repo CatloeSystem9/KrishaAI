@@ -171,6 +171,10 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   const store = new TaskStore();
   const permissions = new PermissionManager();
   permissions.grant('screen.observation');
+  // The server keeps its session permissions in memory: re-establish the
+  // read-only observation grant there too, so the server's authoritative
+  // boundary agrees with the client instead of refusing every screen read.
+  void mirrorScreenObservation();
 
   // Learning + workflow acquisition (Phase 12): learns from task outcomes and
   // user corrections on the shared event bus; learned workflows are reuse
@@ -965,7 +969,40 @@ const FS_WRITE_TOOL_NAMES = new Set([
 ]);
 const FS_READ_TOOL_NAMES = new Set(['spreadsheet.read']);
 
+/**
+ * Mirror ONLY `screen.observation` to the server's session permission state.
+ *
+ * The server keeps its session permissions IN MEMORY (serverSafety.ts), so a
+ * server restart silently drops every grant the browser made. The client
+ * grants `screen.observation` locally at startup (see createAgentSystem), but
+ * that grant never reached the server: the mirror below only carried the
+ * permissions that were granted DURING a task, and an already-granted
+ * permission was skipped. The server therefore refused every UI Automation
+ * and vision request with "permission_denied: screen.observation", and no
+ * screen task could observe — let alone verify — anything.
+ *
+ * Only the READ-ONLY observation domain is mirrored this way; it is already
+ * granted client-side by default. `mouse.control` and `keyboard.control` are
+ * NOT: they stay behind the operator confirmation flow and are mirrored only
+ * once the operator has approved them (see mirrorPermissions below).
+ */
+export async function mirrorScreenObservation(): Promise<void> {
+  try {
+    await fetch('/api/permissions/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grant: ['screen.observation'] }),
+    });
+  } catch {
+    // The protected tool reports an unreachable server or missing grant.
+  }
+}
+
 async function ensureInteractivePermissions(system: AgentSystem, text: string): Promise<void> {
+  // The server's session permissions live in memory: a restarted server has
+  // forgotten the grant, so it is re-established before every task. This is
+  // idempotent and covers screen.observation only.
+  await mirrorScreenObservation();
   const needed = new Set<'screen.observation' | 'mouse.control' | 'keyboard.control' | 'filesystem.write' | 'filesystem.read'>();
   // A screen TASK is one closed-loop goal: even when the request splits into
   // clauses ("open Notepad" + "type hello"), the planner turns them into a single
