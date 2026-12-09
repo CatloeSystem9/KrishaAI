@@ -52,7 +52,7 @@ const EMOTIONAL_STATE_RE =
 
 /** Conditional / counterfactual statements describe a scenario, not reality. */
 const HYPOTHETICAL_RE =
-  /\b(?:if\s+(?:i|we|you|they|he|she|it)\s+(?:were|was|had|do|did|use|migrate|move|switch|build|try|started)|were\s+(?:i|we|you)\s+to|i\s+were\s+to|i'?d\s+(?:use|move|migrate|switch|use)|suppose(?:d)?\s+(?:i|we|you)|let'?s\s+say|hypothetically|in\s+(?:a\s+hypothetical|theoretical)\s+case|imagining\s+that|assuming\s+(?:that\s+)?(?:i|we|the|all)|in\s+theory|for\s+the\s+sake\s+of\s+example)\b/i;
+  /\b(?:if\s+(?:i|we|you|they|he|she|it|there|the|a|an)\s+(?:were|was|had|do|did|use|migrate|move|switch|build|try|started|is|are|be|seem|appears)|were\s+(?:i|we|you)\s+to|i\s+were\s+to|i'?d\s+(?:use|move|migrate|switch|use)|suppose(?:d)?\s+(?:i|we|you)|let'?s\s+say|hypothetically|in\s+(?:a\s+hypothetical|theoretical)\s+case|imagining\s+that|assuming\s+(?:that\s+)?(?:i|we|the|all)|in\s+theory|for\s+the\s+sake\s+of\s+example)\b/i;
 
 /** Hedged statements — the speaker is not sure, so they are not knowledge. */
 const AMBIGUOUS_RE =

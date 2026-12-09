@@ -24,17 +24,33 @@ import { SECRET_VALUE_RE } from './learningTypes';
 
 const MAX_RECORD_BYTES = 4000; // ~4 KB per record cap
 
-/** One finished task. `verified` is true only when verification said 'pass'. */
+/** One finished task. `verified` is true only when the goal-runner verifier
+ * confirmed real state (computer.achieve output.verified). Every other task
+ * is verified=false. */
 export interface EpisodeRecord {
   id: string;
   timestamp: number; // epoch ms
-  goal: string; // redacted, truncated
+  goal: string; // redacted, truncated (the computer.achieve goal when available)
   route: string; // tool/route used (e.g. 'computer.achieve' | 'agent')
   steps: Array<{ type: string; result: string }>; // action type + result only
   outcome: 'pass' | 'fail' | 'uncertain';
   verified: boolean;
   duration_ms: number;
   error: string | null; // redacted error summary
+  model_calls: number; // real model-call count when the goal runner was used
+  /** How the goal was verified (method only - never raw screen text). */
+  verification?: { method: string };
+}
+
+/** The computer.achieve goal-runner result that grounds a verified episode. */
+export interface AchieveEvidence {
+  /** The goal the goal runner was asked to achieve. */
+  goal: string;
+  /** True only when an independent check confirmed the goal on screen. */
+  verified: boolean;
+  /** Which independent check confirmed it (method only, no screen text). */
+  verification?: { method: string };
+  /** The runner's real model-call count for this goal. */
   model_calls: number;
 }
 
@@ -45,7 +61,7 @@ export interface EpisodeSink {
 }
 
 /** Build a thin episode record from a finished AgentTask. */
-export function buildEpisodeRecord(task: AgentTask): EpisodeRecord {
+export function buildEpisodeRecord(task: AgentTask, achieve?: AchieveEvidence): EpisodeRecord {
   const steps = (task.plan?.steps ?? []).map((s) => ({
     type: s.toolName,
     result: s.status,
@@ -60,22 +76,26 @@ export function buildEpisodeRecord(task: AgentTask): EpisodeRecord {
   else if (task.status === 'failed' || task.status === 'cancelled') outcome = 'fail';
   else if (task.status === 'uncertain') outcome = 'uncertain';
 
-  // verified is true ONLY when goal-level verification passed.
-  const verified = task.verification?.outcome === 'pass';
+  // verified is true ONLY when the goal-runner verifier confirmed real state
+  // (computer.achieve output.verified). Agent-core 'pass' alone is not enough:
+  // every other task is verified=false.
+  const verified = achieve?.verified === true;
   const duration_ms = Math.max(0, (task.completedAt ?? task.updatedAt) - task.createdAt);
 
-  return {
+  const record: EpisodeRecord = {
     id: task.id,
     timestamp: task.completedAt ?? Date.now(),
-    goal: task.goal.rawInput,
+    goal: achieve?.goal ?? task.goal.rawInput,
     route,
     steps,
     outcome,
     verified,
     duration_ms,
     error: task.error ?? null,
-    model_calls: executed,
+    model_calls: achieve?.model_calls ?? executed,
   };
+  if (achieve?.verification) record.verification = achieve.verification;
+  return record;
 }
 
 /** Redact secret-like values and truncate fields so nothing sensitive is kept. */
@@ -173,6 +193,10 @@ export function createFetchEpisodeLogger(url: string): EpisodeSink {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: line,
+        }).catch((err) => {
+          // Best-effort: never break task flow, but never silently swallow
+          // delivery failures either — a missing episode should be visible.
+          console.error(`[episode log] POST ${url} failed: ${String(err?.message || err)}`);
         });
       } catch {
         // best-effort; never break task flow

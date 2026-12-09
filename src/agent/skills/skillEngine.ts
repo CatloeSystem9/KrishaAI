@@ -43,6 +43,7 @@ import {
   SKILL_DISABLE_BELOW,
   SKILL_GOAL_MATCH_THRESHOLD,
   SKILL_MIN_RELIABILITY,
+  SKILL_PROMOTION_THRESHOLD,
   SKILL_REUSE_MIN_SCORE,
   SKILL_SEMANTIC_ACCEPT_OVERLAP,
   SKILL_SEMANTIC_ACCEPT_SIMILARITY,
@@ -227,17 +228,17 @@ export class SkillEngine {
       return { learned: true, skillId: existing.id, version: existing.version, reason: 'skill updated from verified improvement' };
     }
 
-    // A manual flow is only promoted after three genuinely verified, matching
-    // successes. Until then it is merely bounded evidence, not an executable
-    // reusable artifact.
+    // A manual flow is only promoted after SKILL_PROMOTION_THRESHOLD genuinely
+    // verified, matching successes. Until then it is merely bounded evidence,
+    // not an executable reusable artifact.
     const repetitions = this.store.recordCandidate(goalPattern, signature, task.id);
-    if (repetitions < 3) {
+    if (repetitions < SKILL_PROMOTION_THRESHOLD) {
       this.events.emit({
         name: 'SKILL_CANDIDATE',
-        payload: { goalPattern, repetitions, needed: 3, steps: steps.length },
+        payload: { goalPattern, repetitions, needed: SKILL_PROMOTION_THRESHOLD, steps: steps.length },
         timestamp: Date.now(),
       });
-      return { learned: false, reason: `verified manual flow seen ${repetitions}/3 times` };
+      return { learned: false, reason: `verified manual flow seen ${repetitions}/${SKILL_PROMOTION_THRESHOLD} times` };
     }
     this.store.removeCandidate(goalPattern, signature);
 

@@ -128,6 +128,9 @@ export class LearningOrchestrator {
       bus.on('TASK_COMPLETED', (event: AgentEvent) => {
         const task = event.taskId ? this.taskResolver?.(event.taskId) : undefined;
         if (!task) return;
+        // Lessons come ONLY from verified episodes — an unverified/uncertain
+        // completion never produces a stored lesson.
+        if (task.verification?.outcome !== 'pass') return;
         const tools = (task.plan?.steps ?? [])
           .map((s) => s.toolName)
           .filter(Boolean);

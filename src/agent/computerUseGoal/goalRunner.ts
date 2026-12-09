@@ -402,6 +402,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
         stats: { ...stats },
         caps: driver.capabilities,
         firstAction: stats.actions === 0,
+        lessons: opts.lessons,
       };
       notes = [];
       let decision: Decision;

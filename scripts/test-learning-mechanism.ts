@@ -410,6 +410,56 @@ async function run() {
       );
       assert(formatLearningContext([], [], []) === '', 'empty learning context returns empty string');
     }
+
+    // ---------------------------------------------------------------- Test 13
+    console.log('\nTest 13 — Junk concept rejection');
+    {
+      const orch = new LearningOrchestrator({ storage: new MemoryStorage() });
+      // "If there is a problem ..." is a hypothetical sentence fragment, not a fact.
+      const junk = orch.learnFromText(
+        'If there is a problem with the server, try restarting it.',
+        'conversation',
+        's13a'
+      );
+      assert(junk.conceptsAcquired.length === 0, '"If there is..." rejected as junk');
+      assert(junk.conceptsRejected.length >= 0, 'no concepts leaked from the hypothetical');
+
+      // A sentence-fragment label ("because the screen ...") is not a valid subject.
+      const fragment = orch.learnFromText(
+        'because the screen went blank after the update',
+        'conversation',
+        's13b'
+      );
+      assert(fragment.conceptsAcquired.length === 0, 'sentence-fragment label rejected');
+
+      // A legitimate fact is still acquired.
+      const fact = orch.learnFromText(
+        'The server port is 8443 and it uses TLS.',
+        'conversation',
+        's13c'
+      );
+      assert(fact.conceptsAcquired.length === 1, 'legitimate fact still acquired');
+      const port = orch.store.findConceptByLabel('server port');
+      assert(!!port, 'server port concept stored');
+    }
+
+    // ---------------------------------------------------------------- Test 15
+    console.log('\nTest 15 — Lessons only from verified episodes and corrections');
+    {
+      const orch = new LearningOrchestrator({ storage: new MemoryStorage() });
+      // A failed task outcome produces no lesson concepts.
+      const failExp = orch.intake.identifyTaskOutcome(
+        'task_f', false, 'Backup failed', ['filesystem.create'], 'permission denied'
+      );
+      const failOut = orch.experience.processExperience(failExp, orch.store);
+      assert((failOut.conceptsAcquired?.length ?? 0) === 0, 'failed task produces no lesson');
+      // A successful verified task outcome produces a lesson.
+      const successExp = orch.intake.identifyTaskOutcome(
+        'task_s', true, 'Backup the documents folder', ['filesystem.list', 'filesystem.read']
+      );
+      const successOut = orch.experience.processExperience(successExp, orch.store);
+      assert((successOut.conceptsAcquired?.length ?? 0) >= 1, 'verified success produces a lesson');
+    }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

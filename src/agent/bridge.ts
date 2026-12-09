@@ -616,6 +616,14 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
       // the route while the stop is active (the driver turns that refusal
       // into an abort, so she says she stopped instead of failing vaguely).
       shouldStop: () => emergencyStop.isActive(),
+      // Lessons come only from verified episodes and explicit user corrections
+      // (gated in the learning layer), never from screen text or tool output.
+      lessons: (goal) =>
+        learningOrchestrator
+          .retrieveRelevantKnowledge(goal)
+          .map((c) => `${c.label}: ${c.definition}`)
+          .map((s) => s.slice(0, 200))
+          .slice(0, 3),
     })
   );
 

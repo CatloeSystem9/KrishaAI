@@ -57,6 +57,9 @@ export interface AchieveDeps {
   onEvent?: (e: RunEvent) => void;
   /** Let the vision loop take over when a recipe cannot finish. Default true. */
   fallbackToVision?: boolean;
+  /** Up to 3 learned lessons for the goal (verified episodes / corrections only).
+   * Only the vision path receives them; the deterministic recipe path is unchanged. */
+  lessons?: (goal: string) => string[];
 }
 
 export type AchieveRoute = 'recipe' | 'vision' | 'recipe+vision' | 'none';
@@ -156,6 +159,7 @@ export async function achieveGoal(goalInput: string, deps: AchieveDeps): Promise
     decider: createVisionDecider(deps.visionCall),
     limits: { ...VISION_LIMITS, ...deps.limits },
     initialNotes,
+    lessons: deps.lessons ? deps.lessons(goal) : undefined,
   });
 
   if (!recipeResult) return { ...visionResult, route: 'vision' };

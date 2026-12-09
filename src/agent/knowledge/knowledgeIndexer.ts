@@ -114,12 +114,16 @@ export class KnowledgeIndexer {
     return plan;
   }
 
-  /** Extract task → result and task → tool relationships after completion. */
+  /** Extract task → result and task → tool relationships after completion.
+   * Only verified episodes contribute to the knowledge graph — unverified,
+   * uncertain, failed or cancelled tasks never become stored lessons. */
   indexTaskCompletion(task: {
     goal?: { description?: string };
     summary?: string;
+    verification?: { outcome?: string } | null;
     plan?: { steps?: Array<{ toolName?: string; status?: string; description?: string }> };
   }): ExtractionPlan {
+    if (task?.verification?.outcome !== 'pass') return { nodes: [], edges: [] };
     const plan: ExtractionPlan = { nodes: [], edges: [] };
     const goal = task?.goal?.description ? clampLabel(task.goal.description, this.graph.limits.maxLabelChars) : '';
     if (!goal) return plan;

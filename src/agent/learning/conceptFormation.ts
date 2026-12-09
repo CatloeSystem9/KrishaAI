@@ -45,6 +45,11 @@ export class ConceptFormation {
   ): { concepts: AcquiredConcept[]; uncertainties: string[] } {
     const text = candidate.content.trim();
     const { label, definition } = this.parseSubjectAndDefinition(text, candidate.context);
+    // A sentence fragment (e.g. "If there is a problem ...", "because the screen ...")
+    // is not a valid concept subject — reject it so junk never becomes knowledge.
+    if (this.isSentenceFragmentLabel(label)) {
+      return { concepts: [], uncertainties: [] };
+    }
     const prerequisites = this.extractPrerequisites(text);
     const now = Date.now();
     const conceptId = `concept_${hashKey(label.toLowerCase())}`;
@@ -221,6 +226,12 @@ export class ConceptFormation {
       .replace(/[\s\-–—:;,]+$/i, '')
       .trim()
       .slice(0, 60);
+  }
+
+  /** True when a parsed label is a sentence fragment rather than a real subject. */
+  private isSentenceFragmentLabel(label: string): boolean {
+    const first = label.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+    return /^(?:if|but|and|or|so|because|when|while|although|though|since|unless|until|before|after|what|which|who|whom|where|why|how)\b/.test(first);
   }
 
   private extractPrerequisites(text: string): string[] {

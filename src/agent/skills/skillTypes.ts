@@ -145,6 +145,8 @@ export interface SkillCandidate {
   updatedAt: number;
 }
 
+/** A manually verified flow must recur this many times before it is promoted to an executable skill. */
+export const SKILL_PROMOTION_THRESHOLD = 3;
 /** Minimum token similarity to treat a task as the same skill (reinforce). */
 export const SKILL_GOAL_MATCH_THRESHOLD = 0.5;
 /** Minimum final match score before a skill may shape a new plan. */

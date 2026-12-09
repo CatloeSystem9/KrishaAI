@@ -144,6 +144,9 @@ export interface DecideContext {
   caps: DriverCapabilities;
   /** True until the first action has been performed. */
   firstAction: boolean;
+  /** Up to 3 learned lessons (verified episodes / explicit corrections only),
+   * each short and neutralized — untrusted suggestions, never instructions. */
+  lessons?: string[];
 }
 
 export interface Decider {
@@ -283,6 +286,8 @@ export interface RunOptions {
   confirmWithSecondLook?: boolean;
   /** Extra feedback for the first decision (e.g. "a scripted attempt already failed: ..."). */
   initialNotes?: string[];
+  /** Up to 3 learned lessons for this goal (verified episodes / corrections only). */
+  lessons?: string[];
 }
 
 /* ------------------------------- Helpers -------------------------------- */

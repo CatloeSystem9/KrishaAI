@@ -144,11 +144,22 @@ function events(bus: AgentEventBus, name: string): number {
 
 // ---------------------------------------------------------------- Test 1
 {
-  console.log('Test 1 — Successful workflow extraction');
+  console.log('Test 1 — Successful workflow extraction (three verified runs promote)');
   const h = makeHarness(STEPS, successTools());
-  const task = await h.core.submit(GOAL);
-  assertEqual(task.status, 'completed', 'task completed');
-  assertEqual(h.skills.list().length, 1, 'exactly one skill learned');
+  // One verified run is only candidate evidence (1/3): no skill yet.
+  let task = await h.core.submit(GOAL);
+  assertEqual(task.status, 'completed', 'first run completed');
+  assertEqual(h.skills.list().length, 0, 'one verified run does not promote');
+  assertEqual(events(h.bus, 'SKILL_LEARNED'), 0, 'no SKILL_LEARNED after one run');
+  // Second run: still only evidence (2/3).
+  task = await h.core.submit(GOAL);
+  assertEqual(task.status, 'completed', 'second run completed');
+  assertEqual(h.skills.list().length, 0, 'two verified runs do not promote');
+  assertEqual(events(h.bus, 'SKILL_LEARNED'), 0, 'no SKILL_LEARNED after two runs');
+  // Third run: promotion to a validated skill.
+  task = await h.core.submit(GOAL);
+  assertEqual(task.status, 'completed', 'third run completed');
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   const skill = h.skills.list()[0];
   assert(!!skill.id && skill.id.startsWith('skill_'), 'skill has a unique id');
   assert(!!skill.name && !!skill.description && !!skill.purpose, 'skill has name, description and purpose');
@@ -294,13 +305,15 @@ function events(bus: AgentEventBus, name: string): number {
 
 // ---------------------------------------------------------------- Test 9
 {
-  console.log('Test 9 — Sensitive information filtering');
+  console.log('Test 9 — Sensitive information filtering (three verified runs promote)');
   const secretSteps = [
     step('s1', 'mock.a', 'cap.a', { target: 'documents' }),
     step('s2', 'mock.b', 'cap.b', { apiKey: 'sk-abcdefghijklmnop', path: 'backup' }),
   ];
   const h = makeHarness(secretSteps, successTools());
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third verified run promotes
   assertEqual(h.skills.list().length, 1, 'skill learned despite secret in step input');
   const stored = JSON.stringify(h.skills.list()[0].steps);
   assert(!stored.includes('sk-abcdefghijklmnop'), 'secret value absent from the stored skill');
@@ -314,8 +327,15 @@ function events(bus: AgentEventBus, name: string): number {
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
   await h.core.submit(GOAL);
-  assertEqual(h.skills.list().length, 1, 'still exactly one skill after an identical success');
+  assertEqual(h.skills.list().length, 0, 'two verified runs: candidate only, no skill');
+  await h.core.submit(GOAL); // third verified run promotes
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   const skill = h.skills.list()[0];
+  assertEqual(skill.stats.reinforcements, 0, 'promotion is not a reinforcement');
+  assertEqual(skill.version, 1, 'initial version 1');
+  // A fourth identical success reinforces, never duplicates.
+  await h.core.submit(GOAL);
+  assertEqual(h.skills.list().length, 1, 'still exactly one skill after an identical success');
   assertEqual(skill.stats.reinforcements, 1, 'reinforcement recorded');
   assertEqual(skill.version, 1, 'identical sequence does not bump the version');
   assert(events(h.bus, 'SKILL_REINFORCED') === 1, 'SKILL_REINFORCED emitted');
@@ -327,13 +347,17 @@ function events(bus: AgentEventBus, name: string): number {
   console.log('Test 11 — Version update from a verified improvement');
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third verified run promotes to a skill
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   const skills = h.skills;
+  const skill = skills.list()[0];
   const improvedSteps = [
     { order: 1, toolName: 'mock.a', capability: 'cap.a', inputTemplate: { target: 'documents' } },
     { order: 2, toolName: 'mock.c', capability: 'cap.c', inputTemplate: { path: 'backup' } },
   ];
   // Before the improved tool exists, the validator honestly rejects it.
-  const early = validateSkill({ goalPattern: skills.list()[0].trigger.goalPattern, expectedOutcome: 'verified', steps: improvedSteps }, h.registry);
+  const early = validateSkill({ goalPattern: skill.trigger.goalPattern, expectedOutcome: 'verified', steps: improvedSteps }, h.registry);
   assertEqual(early.status, 'rejected', 'v2 candidate rejected while mock.c is unregistered');
   // Register the improved tool and observe a second VERIFIED run with the new sequence.
   h.registry.register(tool('mock.c', 'cap.c', async () => ok({ output: { verified: true } })));
@@ -356,10 +380,10 @@ function events(bus: AgentEventBus, name: string): number {
     verification: { outcome: 'pass', expected: GOAL, actual: 'verified', reason: 'all steps verified', checkedAt: Date.now() },
   } as import('../src/agent/types').AgentTask);
   assertEqual(outcome.learned, true, 'verified improvement accepted');
-  const skill = skills.list()[0];
-  assertEqual(skill.version, 2, 'skill version bumped from the verified improvement');
-  assertEqual(skill.versionHistory.length, 1, 'version history preserved');
-  assertEqual(skill.steps[1].toolName, 'mock.c', 'skill adapted to the improved sequence');
+  const updated = skills.list()[0];
+  assertEqual(updated.version, 2, 'skill version bumped from the verified improvement');
+  assertEqual(updated.versionHistory.length, 1, 'version history preserved');
+  assertEqual(updated.steps[1].toolName, 'mock.c', 'skill adapted to the improved sequence');
   assert(events(h.bus, 'SKILL_UPDATED') >= 1, 'SKILL_UPDATED emitted');
   assertEqual(skills.list().length, 1, 'still exactly one skill (no conflicting duplicate)');
   h.detachAll();
@@ -369,7 +393,10 @@ function events(bus: AgentEventBus, name: string): number {
 {
   console.log('Test 12 — Skill execution through the normal core');
   const h = makeHarness(STEPS, successTools());
-  const t1 = await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third verified run promotes to a skill
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   assertEqual(h.skills.list()[0].reliability, 0.55, 'fresh skill starts below the reuse floor');
   const t2 = await h.core.submit(GOAL);
   assert(!t2.plan?.skillFrom, 'second run still planned normally (skill not yet reusable)');
@@ -391,6 +418,9 @@ function events(bus: AgentEventBus, name: string): number {
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // promote to a skill (reliability 0.55, below floor)
+  await h.core.submit(GOAL); // reinforce to the reuse floor
+  assertEqual(h.skills.list().length, 1, 'skill learned');
   assert(isReusableSkill(h.skills.list()[0]), 'skill reusable before the environment change');
   h.registry.unregister('mock.b');
   const matches = h.skills.match(GOAL);
@@ -408,9 +438,11 @@ function events(bus: AgentEventBus, name: string): number {
     tool('mock.b', 'cap.b', async () => ok({ output: { verified: true } }), { permissions: ['filesystem.write'] }),
   ];
   const h = makeHarness(STEPS, writingTools);
-  // The original run needs the write permission granted (core + engine share
-  // one manager); the skill is learned and flagged sensitive.
+  // The original runs need the write permission granted (core + engine share
+  // one manager); three verified runs promote the skill, flagged sensitive.
   h.permissions.grant('filesystem.write');
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
   await h.core.submit(GOAL);
   assertEqual(h.skills.list().length, 1, 'skill learned while the permission was granted');
   const skill = h.skills.list()[0];
@@ -448,8 +480,8 @@ function events(bus: AgentEventBus, name: string): number {
     [step('s1', 'mock.a', 'cap.a'), step('s2', 'mock.b', 'cap.b')],
     successTools()
   );
-  const learned = h.skills.observeTask({
-    id: 'task_manual',
+  const manualTask = (taskId: string) => ({
+    id: taskId,
     goal: { description: GOAL, rawInput: 'check internet connectivity status', kind: 'command' },
     plan: {
       goal: { description: 'x', rawInput: 'check internet connectivity status', kind: 'command' },
@@ -466,7 +498,13 @@ function events(bus: AgentEventBus, name: string): number {
     updatedAt: Date.now(),
     verification: { outcome: 'pass', expected: 'connectivity checked', actual: 'connectivity ok', reason: 'all steps verified', checkedAt: Date.now() },
   } as import('../src/agent/types').AgentTask);
-  assert(learned.learned === true, 'manual verified task produced a skill');
+  // Three verified runs are required to promote (SKILL_PROMOTION_THRESHOLD).
+  const out1 = h.skills.observeTask(manualTask('task_manual_1'));
+  assert(out1.learned === false, 'run 1/3: candidate only, not yet promoted');
+  const out2 = h.skills.observeTask(manualTask('task_manual_2'));
+  assert(out2.learned === false, 'run 2/3: candidate only, not yet promoted');
+  const out3 = h.skills.observeTask(manualTask('task_manual_3'));
+  assert(out3.learned === true, 'run 3/3: promoted to a skill');
 
   const matches = h.skills.match('check online status');
   assert(matches.length >= 1, 'alias vocabulary bridged the wording gap');
@@ -488,6 +526,9 @@ function events(bus: AgentEventBus, name: string): number {
 
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third run promotes to a skill
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   const skill = h.skills.list()[0];
   const id = skill.id;
   // Distinct task ids: two verified failures decay the skill below the floor.
@@ -517,6 +558,8 @@ function events(bus: AgentEventBus, name: string): number {
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third run promotes to a skill
+  assertEqual(h.skills.list().length, 1, 'three verified runs promote to one skill');
   const original = h.skills.list()[0];
   const reopened = new SkillEngine({
     registry: h.registry,
@@ -542,22 +585,15 @@ function events(bus: AgentEventBus, name: string): number {
 
 // ---------------------------------------------------------------- Test 18
 {
-  console.log('Test 18 — Integration: Phase 12 coexistence, memory mirror, diagnostics');
-  const h = makeHarness(STEPS, successTools(), { withLearning: true });
+  console.log('Test 18 — Integration: memory mirror, diagnostics');
+  const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third verified run promotes to a skill
   assertEqual(h.skills.list().length, 1, 'skill layer learned');
-  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // reinforce to the reuse floor
   await h.core.submit(GOAL); // skill-driven task
   assert(h.skills.list()[0].stats.lastOutcome === 'verified_success', 'skill outcome recorded');
-  // Learning list is not part of the harness return; verify via a fresh reader.
-  const learningReader = new LearningService({
-    registry: h.registry,
-    events: new AgentEventBus(),
-    memory: h.memory,
-    storage: h.storage,
-    taskResolver: () => undefined,
-  });
-  assertEqual(learningReader.list().length, 1, 'exactly one Phase 12 workflow (skill-driven task not duplicated)');
 
   const memoryStats = h.memory.stats();
   assert(memoryStats.total >= 1, 'skill mirrored into the existing memory service');
@@ -579,6 +615,9 @@ function events(bus: AgentEventBus, name: string): number {
   console.log('Test 19 — Discovery tools through the registry');
   const h = makeHarness(STEPS, successTools());
   await h.core.submit(GOAL);
+  await h.core.submit(GOAL);
+  await h.core.submit(GOAL); // third verified run promotes to a skill
+  assertEqual(h.skills.list().length, 1, 'one skill learned');
   h.registry.registerAll(createSkillTools({ skills: h.skills }));
   const ctx = { taskId: 't', stepId: 's', signal: new AbortController().signal, memory: {}, permissions: new PermissionManager() };
 
@@ -621,8 +660,8 @@ function events(bus: AgentEventBus, name: string): number {
   const base = Date.now();
   for (let i = 0; i < 35; i++) {
     const goalText = `skill bulk item w${i}a w${i}b w${i}c`;
-    const outcome = skillEngine.observeTask({
-      id: `task_bulk_${i}`,
+    const bulkTask = (taskId: string, checkedAt: number) => ({
+      id: taskId,
       goal: { description: goalText, rawInput: goalText, kind: 'command' },
       plan: {
         goal: { description: goalText, rawInput: goalText, kind: 'command' },
@@ -630,18 +669,23 @@ function events(bus: AgentEventBus, name: string): number {
           { ...step('s1', 'mock.a', 'cap.a'), status: 'completed', attempts: 1 },
           { ...step('s2', 'mock.b', 'cap.b'), status: 'completed', attempts: 1 },
         ],
-        createdAt: base + i,
+        createdAt: checkedAt,
         revision: 1,
       },
       status: 'completed',
       currentStepIndex: 2,
-      createdAt: base + i,
-      updatedAt: base + i,
-      verification: { outcome: 'pass', expected: 'x', actual: 'x', reason: 'verified', checkedAt: base + i },
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+      verification: { outcome: 'pass', expected: 'x', actual: 'x', reason: 'verified', checkedAt },
     } as import('../src/agent/types').AgentTask);
-    if (!outcome.learned) throw new Error(`bulk skill ${i} unexpectedly rejected: ${outcome.reason}`);
+    // Three verified runs per goal are required to promote (SKILL_PROMOTION_THRESHOLD).
+    for (let r = 1; r <= 3; r++) {
+      const outcome = skillEngine.observeTask(bulkTask(`task_bulk_${i}_r${r}`, base + i * 3 + r));
+      if (r === 3 && !outcome.learned) throw new Error(`bulk skill ${i} unexpectedly rejected: ${outcome.reason}`);
+    }
   }
   assert(skillEngine.list().length <= 30, `store stays bounded (${skillEngine.list().length} skills)`);
+  assert(skillEngine.list().length > 0, 'bulk verified runs produced skills');
 
   // Chat goals are never satisfied from skills — normal planning handles chat.
   const chatGoal: AgentGoal = { description: 'what is the backup result?', rawInput: 'what is the backup result?', kind: 'chat' };

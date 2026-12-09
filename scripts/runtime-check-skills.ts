@@ -137,11 +137,35 @@ async function main() {
   });
 
   // ---- 1. Verified natural-language run is learned into a skill ------------
+  // One verified run is only candidate evidence (1/3); three promote to a skill.
   const task1 = await core.submit(GOAL);
   assertEqual(task1.status, 'completed', 'natural-language task completed through planner + gate');
   assertEqual(task1.verification?.outcome, 'pass', 'goal-level verification passed');
   assertEqual(learning.list().length, 1, 'Phase 12 workflow learned alongside');
-  assertEqual(skills.list().length, 1, 'exactly one skill learned');
+  assertEqual(skills.list().length, 0, 'one verified run does not yet promote');
+  // Two further verified runs of the same flow promote it to a validated skill.
+  const manual = (taskId: string) => ({
+    id: taskId,
+    goal: { description: GOAL, rawInput: GOAL, kind: 'command' },
+    plan: {
+      goal: { description: GOAL, rawInput: GOAL, kind: 'command' },
+      steps: [
+        { id: 's1', description: 'mock.a step', toolName: 'filesystem.list', capability: 'filesystem.list', input: {}, status: 'completed', attempts: 1, verified: true },
+        { id: 's2', description: 'mock.b step', toolName: 'filesystem.read', capability: 'filesystem.read', input: {}, status: 'completed', attempts: 1, verified: true },
+      ],
+      createdAt: Date.now(),
+      revision: 1,
+    },
+    status: 'completed',
+    currentStepIndex: 2,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    verification: { outcome: 'pass', expected: GOAL, actual: 'verified', reason: 'all steps verified', checkedAt: Date.now() },
+  } as import('../src/agent/types').AgentTask);
+  assertEqual(skills.observeTask(manual('runtime_skill_2')).learned, false, 'run 2/3: candidate only');
+  const out3 = skills.observeTask(manual('runtime_skill_3'));
+  assertEqual(out3.learned, true, 'run 3/3: promoted to a validated skill');
+  assertEqual(skills.list().length, 1, 'exactly one skill learned after three verified runs');
   const skill = skills.list()[0];
   assertEqual(skill.validation.status, 'validated', 'skill validated');
   assertEqual(skill.steps[0].toolName, 'filesystem.list', 'skill step 1 from the real plan');

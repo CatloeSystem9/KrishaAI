@@ -14,7 +14,7 @@
 import type { AgentTask, PlanStep, ToolResult, Verification, TaskVerification } from './types';
 import type { AgentEventBus } from './events';
 import type { EpisodeLogger } from './learning/episodeLog';
-import { buildEpisodeRecord } from './learning/episodeLog';
+import { buildEpisodeRecord, type AchieveEvidence } from './learning/episodeLog';
 import type { ToolRegistry } from './toolRegistry';
 import type { TaskStore } from './taskState';
 import type { Planner } from './planner';
@@ -222,6 +222,7 @@ export class AgentCore {
       });
       this.events.emit({ name: aborted && mode === 'pause' ? 'TASK_PAUSED' : aborted ? 'TASK_CANCELLED' : 'TASK_FAILED', taskId, payload: { error: message }, timestamp: Date.now() });
       this.finalizeTask(taskId, aborted ? (mode === 'pause' ? 'cancelled' : 'cancelled') : 'failed');
+      this.episodeLogger?.record(buildEpisodeRecord(this.store.get(taskId)!));
       return this.store.get(taskId)!;
     } finally {
       this.controllers.delete(taskId);
@@ -340,6 +341,7 @@ export class AgentCore {
       });
       this.finalizeTask(taskId, aborted ? 'cancelled' : 'failed');
       this.events.emit({ name: aborted ? 'TASK_CANCELLED' : 'TASK_FAILED', taskId, payload: { error: message }, timestamp: Date.now() });
+      this.episodeLogger?.record(buildEpisodeRecord(this.store.get(taskId)!));
       return this.store.get(taskId)!;
     } finally {
       this.controllers.delete(taskId);
@@ -435,6 +437,8 @@ export class AgentCore {
     // Snapshot the plan reference; store.update mutates the same object.
     const taskNow = this.store.get(task.id)!;
     const plan = taskNow.plan!;
+    /** The computer.achieve goal-runner result for this run (verified state, goal, model calls). */
+    let lastAchieve: AchieveEvidence | undefined;
 
     for (let index = 0; index < plan.steps.length; index++) {
       if (signal.aborted) {
@@ -455,6 +459,7 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'cancelled');
         this.events.emit({ name: 'TASK_CANCELLED', taskId: task.id, timestamp: Date.now() });
+        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
         return;
       }
 
@@ -542,12 +547,33 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'failed');
         this.events.emit({ name: 'TASK_FAILED', taskId: task.id, payload: { error: step.error, stepId: step.id }, timestamp: Date.now() });
+        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
         return;
       }
       step.input = resolveContextRefs(step.input, taskContext);
 
       this.planning?.nodeStarted(task.id, step.id);
       const finishedStep = await this.runStepWithRetry(step, taskNow, signal);
+
+      // Capture the computer.achieve goal-runner result so a verified run
+      // lands in the episode log as verified=true (never screen text).
+      if (
+        step.toolName === 'computer.achieve' &&
+        (finishedStep.status === 'completed' || finishedStep.status === 'uncertain') &&
+        finishedStep.result
+      ) {
+        const out = (finishedStep.result.output ?? {}) as Record<string, unknown>;
+        const input = (step.input ?? {}) as Record<string, unknown>;
+        lastAchieve = {
+          goal: typeof input.goal === 'string' ? input.goal : '',
+          verified: out.verified === true,
+          verification:
+            out.verification && typeof out.verification === 'object'
+              ? { method: String((out.verification as Record<string, unknown>).method ?? '') }
+              : undefined,
+          model_calls: typeof out.modelCalls === 'number' ? out.modelCalls : 0,
+        };
+      }
 
       // ---- Context store (Phase 10): bounded output preserved for later steps.
       if (step.outputKey && finishedStep.result && finishedStep.result.output !== undefined) {
@@ -589,6 +615,7 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'cancelled');
         this.events.emit({ name: 'TASK_CANCELLED', taskId: task.id, timestamp: Date.now() });
+        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
         return;
       }
 
@@ -729,7 +756,7 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'failed');
         this.events.emit({ name: 'TASK_FAILED', taskId: task.id, payload: { error: finishedStep.error, stepId: step.id }, timestamp: Date.now() });
-        this.episodeLogger?.record(buildEpisodeRecord(task));
+        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
         return;
       }
 
@@ -753,6 +780,7 @@ export class AgentCore {
             payload: { summary: this.store.get(task.id)?.summary, reason: 'objective evidence produced early' },
             timestamp: Date.now(),
           });
+          this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
           return;
         }
       }
@@ -773,7 +801,7 @@ export class AgentCore {
     });
     this.finalizeTask(task.id, 'completed');
     this.events.emit({ name: 'TASK_COMPLETED', taskId: task.id, payload: { summary: this.store.get(task.id)?.summary, verification: anyUncertain ? 'uncertain' : 'pass' }, timestamp: Date.now() });
-    this.episodeLogger?.record(buildEpisodeRecord(task));
+    this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
   }
 
   /** Resolve a step to a concrete tool: capability selection first, then direct name. */

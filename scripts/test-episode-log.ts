@@ -76,9 +76,18 @@ function makeTask(overrides: Partial<{
   const sink = new MemorySink();
   const log = new EpisodeLogger(sink);
   const task = makeTask({ status: 'completed', verification: { outcome: 'pass', expected: 'ok', actual: 'ok', reason: 'v', checkedAt: 2000 }, completedAt: 2500 });
+  // Agent-core 'pass' alone does NOT make an episode verified: only the
+  // goal-runner verifier can.
   log.record(buildEpisodeRecord(task));
-  const [line] = sink.lines;
-  const rec = JSON.parse(line) as EpisodeRecord;
+  const [unverifiedLine] = sink.lines;
+  const unverifiedRec = JSON.parse(unverifiedLine) as EpisodeRecord;
+  assert(unverifiedRec.verified === false, 'agent-core pass without goal-runner confirmation -> verified=false');
+
+  // A goal-runner confirmed run IS verified.
+  sink.lines.length = 0;
+  log.record(buildEpisodeRecord(task, { goal: 'open Calculator and do 1+1', verified: true, verification: { method: 'calculator-display' }, model_calls: 2 }));
+  const [verifiedLine] = sink.lines;
+  const rec = JSON.parse(verifiedLine) as EpisodeRecord;
   assert(typeof rec.id === 'string' && rec.id.length > 0, 'has id');
   assert(typeof rec.timestamp === 'number', 'has timestamp');
   assert(typeof rec.goal === 'string' && rec.goal.length > 0, 'has goal text');
@@ -86,9 +95,10 @@ function makeTask(overrides: Partial<{
   assert(Array.isArray(rec.steps) && rec.steps.length === 2, 'has steps array');
   assert(rec.steps.every((s: any) => typeof s.type === 'string' && typeof s.result === 'string'), 'steps are type+result only');
   assert(rec.outcome === 'pass', 'outcome pass for completed');
-  assert(rec.verified === true, 'verified true when verification passed');
+  assert(rec.verified === true, 'verified true when the goal runner confirmed the goal');
+  assert(rec.model_calls === 2, 'real model-call count carried');
   assert(typeof rec.duration_ms === 'number' && rec.duration_ms > 0, 'has duration_ms');
-  assert(typeof rec.model_calls === 'number', 'has model_calls');
+  assert(rec.verification?.method === 'calculator-display', 'verification method carried (no screen text)');
   // No raw screen/input/secret fields stored.
   assert(!('input' in rec) && !('output' in rec), 'no tool input/output stored');
 }
@@ -114,24 +124,35 @@ function makeTask(overrides: Partial<{
   assert(rec.steps[0].type === 'computer.achieve' && rec.steps[0].result === 'completed', 'step type+result preserved');
 }
 
-// ---------------------------------------------------------------- Test 3: failed/uncertain never verified
+// ---------------------------------------------------------------- Test 3: only goal-runner confirmation verifies
 
 {
-  console.log('Test 3 — failed / uncertain tasks are never logged as verified');
-  const cases: Array<{ status: 'failed' | 'uncertain' | 'completed'; verificationOutcome: 'pass' | 'uncertain' | 'fail' | null; expectVerified: boolean }> = [
-    { status: 'failed', verificationOutcome: 'fail', expectVerified: false },
-    { status: 'uncertain', verificationOutcome: 'uncertain', expectVerified: false },
-    { status: 'completed', verificationOutcome: 'pass', expectVerified: true },
-    { status: 'completed', verificationOutcome: null, expectVerified: false },
+  console.log('Test 3 — verified requires goal-runner confirmation, not agent-core pass');
+  // Without goal-runner evidence, nothing is ever verified (even agent-core 'pass').
+  const noEvidence: Array<{ status: 'failed' | 'uncertain' | 'completed'; verificationOutcome: 'pass' | 'uncertain' | 'fail' | null }> = [
+    { status: 'failed', verificationOutcome: 'fail' },
+    { status: 'uncertain', verificationOutcome: 'uncertain' },
+    { status: 'completed', verificationOutcome: 'pass' },
+    { status: 'completed', verificationOutcome: null },
   ];
-  for (const c of cases) {
+  for (const c of noEvidence) {
     const task = makeTask({ status: c.status, verification: c.verificationOutcome ? { outcome: c.verificationOutcome, expected: 'e', actual: 'a', reason: 'r', checkedAt: 1 } : null });
     const rec = buildEpisodeRecord(task);
-    assert(rec.verified === c.expectVerified, `${c.status} (verification=${c.verificationOutcome ?? 'null'}) -> verified=${c.expectVerified}`);
+    assert(rec.verified === false, `${c.status} (verification=${c.verificationOutcome ?? 'null'}) with no goal-runner evidence -> verified=false`);
     if (c.status === 'failed' || c.status === 'uncertain') {
       assert(rec.outcome !== 'pass', `${c.status} outcome not pass`);
     }
   }
+
+  // Goal-runner confirmation makes the episode verified.
+  const confirmed = makeTask({ status: 'completed', verification: { outcome: 'pass', expected: 'e', actual: 'a', reason: 'r', checkedAt: 1 } });
+  const recConfirmed = buildEpisodeRecord(confirmed, { goal: 'open Calculator and do 77*88', verified: true, verification: { method: 'calculator-display' }, model_calls: 3 });
+  assert(recConfirmed.verified === true, 'goal-runner confirmed run -> verified=true');
+  assert(recConfirmed.model_calls === 3, 'real model-call count carried');
+
+  // Goal-runner rejection (verified=false) never verifies.
+  const recRejected = buildEpisodeRecord(confirmed, { goal: 'open Calculator and do 77*88', verified: false, model_calls: 3 });
+  assert(recRejected.verified === false, 'goal-runner rejected run -> verified=false');
 }
 
 // ---------------------------------------------------------------- Test 4: per-record ~4 KB cap
@@ -181,16 +202,20 @@ function makeTask(overrides: Partial<{
   const log = new EpisodeLogger(sink);
   for (let i = 0; i < 10; i++) {
     const status = i % 2 === 0 ? 'completed' : 'failed';
-    log.record(buildEpisodeRecord(makeTask({
+    const task = makeTask({
       goal: `task ${i}`,
       status,
       verification: status === 'completed' ? { outcome: 'pass', expected: 'e', actual: 'a', reason: 'r', checkedAt: 1 } : { outcome: 'fail', expected: 'e', actual: 'a', reason: 'r', checkedAt: 1 },
-    })));
+    });
+    // Completed tasks are goal-runner confirmed; failed tasks are not.
+    log.record(buildEpisodeRecord(task, status === 'completed'
+      ? { goal: `task ${i}`, verified: true, model_calls: 1 }
+      : { goal: `task ${i}`, verified: false, model_calls: 0 }));
   }
   const last3 = log.readLast(3);
   assert(last3.length === 3, `readLast(3) returns 3 (got ${last3.length})`);
   assert(last3[2].goal === 'task 9', 'last3 newest is task 9');
-  // i=7 failed (verified false), i=8 completed pass (verified true), i=9 failed (verified false)
+  // i=7 failed (verified false), i=8 completed + confirmed (verified true), i=9 failed (verified false)
   assert(last3[0].verified === false && last3[1].verified === true && last3[2].verified === false, 'readLast preserves verified');
 }
 

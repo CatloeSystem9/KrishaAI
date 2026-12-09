@@ -42,6 +42,12 @@ export class ExperienceLearning {
       };
     }
 
+    // Lessons come ONLY from verified (successful) episodes — failures never
+    // produce stored lessons, only honest uncertainty.
+    if (record.outcome !== 'success') {
+      return {};
+    }
+
     if (!record.lessonDerived) {
       return {};
     }
