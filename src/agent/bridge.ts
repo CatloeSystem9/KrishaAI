@@ -25,6 +25,7 @@ import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, is
 import { createOfficeTools } from './office/officeTools';
 import { createCodeReviewTools } from './codeReview/codeReviewTools';
 import { LearningService } from './learning/learningService';
+import { EpisodeLogger, createFetchEpisodeLogger } from './learning/episodeLog';
 import { WorkflowAwarePlanner } from './learning/workflowPlanner';
 import { LearningOrchestrator } from './learning/learningOrchestrator';
 import { SkillEngine, SkillAwarePlanner, createSkillTools } from './skills';
@@ -269,6 +270,10 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     // receive relevantMemories and the cycle is traceable end to end.
     contextProvider: (input, taskId) => contextEngine.getTaskContext(taskId) ?? contextEngine.buildContext({ input, taskId, now: Date.now() }),
     learningProvider: (input) => learningOrchestrator.buildReasoningContext(input),
+    // Durable episode log: browser sends each finished task to the loopback
+    // server route, which appends it to .krisha/episodes.jsonl (append-only,
+    // rotated at ~5 MB). Best-effort — never breaks task flow.
+    episodeLogger: new EpisodeLogger(createFetchEpisodeLogger('/api/krisha/episode')),
   });
 
   registry.registerAll(createBrowserTools());

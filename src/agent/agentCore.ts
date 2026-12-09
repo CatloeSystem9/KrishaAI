@@ -13,6 +13,8 @@
  */
 import type { AgentTask, PlanStep, ToolResult, Verification, TaskVerification } from './types';
 import type { AgentEventBus } from './events';
+import type { EpisodeLogger } from './learning/episodeLog';
+import { buildEpisodeRecord } from './learning/episodeLog';
 import type { ToolRegistry } from './toolRegistry';
 import type { TaskStore } from './taskState';
 import type { Planner } from './planner';
@@ -62,6 +64,12 @@ export interface AgentCoreOptions {
         gaps: string[];
       }
     | undefined;
+  /**
+   * Durable episode log — optional server-side logger. When provided, one
+   * thin, redacted episode record is written for every finished task
+   * (pass/fail/uncertain). Absent = no logging, behavior unchanged.
+   */
+  episodeLogger?: EpisodeLogger;
   stepTimeoutMs?: number;
   maxAttemptsPerStep?: number;
   retryDelayMs?: number;
@@ -81,6 +89,8 @@ export class AgentCore {
   private planning?: PlanEngine;
   private readonly contextProvider?: AgentCoreOptions['contextProvider'];
   private readonly learningProvider?: AgentCoreOptions['learningProvider'];
+  /** Durable episode log logger (optional, server-side). */
+  private readonly episodeLogger?: AgentCoreOptions['episodeLogger'];
   /** Intelligence Loop v1 — bounded per-task cycle observability. */
   readonly cycleTrace = new CycleTraceStore();
   private stepTimeoutMs: number;
@@ -101,6 +111,7 @@ export class AgentCore {
     this.permissions = options.permissions ?? new PermissionManager();
     this.contextProvider = options.contextProvider;
     this.learningProvider = options.learningProvider;
+    this.episodeLogger = options.episodeLogger;
     this.recovery = options.recovery ?? new RecoveryManager({
       registry: this.registry,
       events: this.events,
@@ -718,6 +729,7 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'failed');
         this.events.emit({ name: 'TASK_FAILED', taskId: task.id, payload: { error: finishedStep.error, stepId: step.id }, timestamp: Date.now() });
+        this.episodeLogger?.record(buildEpisodeRecord(task));
         return;
       }
 
@@ -761,6 +773,7 @@ export class AgentCore {
     });
     this.finalizeTask(task.id, 'completed');
     this.events.emit({ name: 'TASK_COMPLETED', taskId: task.id, payload: { summary: this.store.get(task.id)?.summary, verification: anyUncertain ? 'uncertain' : 'pass' }, timestamp: Date.now() });
+    this.episodeLogger?.record(buildEpisodeRecord(task));
   }
 
   /** Resolve a step to a concrete tool: capability selection first, then direct name. */

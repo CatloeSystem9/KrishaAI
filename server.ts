@@ -40,6 +40,8 @@ import {
   ModelRouter,
   RequestCoalescer,
 } from "./src/agent/routing";
+import { createFileEpisodeSink } from "./src/server/episodeLogFile";
+import { redactEpisode } from "./src/agent/learning/episodeLog";
 // Context Engine v1: local-first, cache-first, network-last context selection.
 // (Imported with an explicit /index specifier: './src/agent/context' already
 // refers to the Phase 10 task-context helper module context.ts.)
@@ -524,6 +526,11 @@ const PORT = Number(process.env.KRISHA_PORT) || 3000;
 // KRISHA_BIND override and is a separately designed feature (decision D6).
 const BIND = process.env.KRISHA_BIND || "127.0.0.1";
 
+// Durable episode log (append-only JSONL). .krisha/ is gitignored so the log
+// survives reloads and is never committed. Written server-side only.
+const EPISODE_LOG_PATH = path.resolve(process.cwd(), ".krisha", "episodes.jsonl");
+const episodeLogSink = createFileEpisodeSink(EPISODE_LOG_PATH);
+
 // E5 M1d — request size guard BEFORE body parsing: 1 MB default, 10 MB only
 // for the endpoints that legitimately carry base64 media payloads.
 const LARGE_BODY_PATHS = new Set([
@@ -716,6 +723,62 @@ app.get("/api/health", (req, res) => {
       serverTime: Date.now(),
     },
   });
+});
+
+// Durable episode log — append-only, loopback-only, behind the safety gate.
+// POST appends one redacted episode record (no edit/delete endpoint exists).
+// GET returns the last N episodes for the exam / learning panel.
+function isLoopbackRequest(req: import("express").Request): boolean {
+  const ip = req.ip ?? req.socket?.remoteAddress ?? '';
+  const host = req.hostname ?? '';
+  if (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') return true;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  return false;
+}
+
+app.post("/api/krisha/episode", (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: 'loopback only' });
+  // Behind the existing safety gate: refuse writes while emergency-stopped.
+  if (stopKind() === 'ACTIVE_CREDENTIALED' || stopKind() === 'ACTIVE_NO_CREDENTIAL') {
+    return res.status(503).json({ ok: false, error: 'stopped' });
+  }
+  try {
+    const incoming = req.body ?? {};
+    const record: { goal?: string; route?: string; steps?: unknown[]; outcome?: unknown; verified?: unknown; duration_ms?: unknown; error?: unknown; model_calls?: unknown; timestamp?: unknown; id?: unknown } = incoming;
+    const redacted = redactEpisode({
+      id: String(record.id ?? ''),
+      timestamp: typeof record.timestamp === 'number' ? record.timestamp : Date.now(),
+      goal: typeof record.goal === 'string' ? record.goal : '',
+      route: typeof record.route === 'string' ? record.route : '',
+      steps: (Array.isArray(record.steps) ? record.steps : []).map((s: unknown) => ({
+        type: typeof s === 'object' && s !== null && typeof (s as { type?: unknown }).type === 'string' ? (s as { type: string }).type : '',
+        result: typeof s === 'object' && s !== null && typeof (s as { result?: unknown }).result === 'string' ? (s as { result: string }).result : '',
+      })),
+      outcome: record.outcome === 'pass' || record.outcome === 'fail' || record.outcome === 'uncertain' ? record.outcome : 'uncertain',
+      verified: record.verified === true,
+      duration_ms: typeof record.duration_ms === 'number' ? record.duration_ms : 0,
+      error: typeof record.error === 'string' ? record.error : null,
+      model_calls: typeof record.model_calls === 'number' ? record.model_calls : 0,
+    });
+    episodeLogSink.append(JSON.stringify(redacted) + '\n');
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ ok: false, error: 'append failed' });
+  }
+});
+
+app.get("/api/krisha/episodes", (_req, res) => {
+  try {
+    const limit = Math.max(0, Math.min(parseInt(String((_req as import("express").Request).query?.limit ?? '50'), 10) || 50, 500));
+    const lines = episodeLogSink.readLines();
+    const out = [];
+    for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+      try { out.push(JSON.parse(lines[i])); } catch { /* ignore corrupt lines */ }
+    }
+    res.json({ ok: true, count: out.length, episodes: out.reverse() });
+  } catch {
+    res.status(500).json({ ok: false, error: 'read failed' });
+  }
 });
 
 // Google Maps background status
