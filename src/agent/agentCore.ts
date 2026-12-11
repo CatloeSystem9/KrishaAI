@@ -14,7 +14,14 @@
 import type { AgentTask, PlanStep, ToolResult, Verification, TaskVerification } from './types';
 import type { AgentEventBus } from './events';
 import type { EpisodeLogger } from './learning/episodeLog';
-import { buildEpisodeRecord, type AchieveEvidence } from './learning/episodeLog';
+import {
+  buildEpisodeRecord,
+  buildImplicitFeedback,
+  type AchieveEvidence,
+  type ImplicitFeedbackSignal,
+  type UniversalVerifierEvidence,
+  type VerifierDomain,
+} from './learning/episodeLog';
 import type { ToolRegistry } from './toolRegistry';
 import type { TaskStore } from './taskState';
 import type { Planner } from './planner';
@@ -70,6 +77,16 @@ export interface AgentCoreOptions {
    * (pass/fail/uncertain). Absent = no logging, behavior unchanged.
    */
   episodeLogger?: EpisodeLogger;
+  /** Optional bandit/adaptive tool selector when multiple tools match a capability. */
+  strategySelector?: (capability: string, candidates: string[]) => string;
+  /** Optional causal failure-diagnosis fallback when a step fails. */
+  adaptiveFallback?: (
+    step: PlanStep,
+    error: string,
+    excludedTools: Set<string>
+  ) => { step: PlanStep; hypothesis: string; fromMemory: boolean } | null;
+  /** Optional callback when an adaptive fallback step succeeds. */
+  onAdaptiveSuccess?: (failedTool: string, error: string, winningTool: string) => void;
   stepTimeoutMs?: number;
   maxAttemptsPerStep?: number;
   retryDelayMs?: number;
@@ -91,6 +108,9 @@ export class AgentCore {
   private readonly learningProvider?: AgentCoreOptions['learningProvider'];
   /** Durable episode log logger (optional, server-side). */
   private readonly episodeLogger?: AgentCoreOptions['episodeLogger'];
+  private readonly strategySelector?: AgentCoreOptions['strategySelector'];
+  private readonly adaptiveFallback?: AgentCoreOptions['adaptiveFallback'];
+  private readonly onAdaptiveSuccess?: AgentCoreOptions['onAdaptiveSuccess'];
   /** Intelligence Loop v1 — bounded per-task cycle observability. */
   readonly cycleTrace = new CycleTraceStore();
   private stepTimeoutMs: number;
@@ -112,6 +132,9 @@ export class AgentCore {
     this.contextProvider = options.contextProvider;
     this.learningProvider = options.learningProvider;
     this.episodeLogger = options.episodeLogger;
+    this.strategySelector = options.strategySelector;
+    this.adaptiveFallback = options.adaptiveFallback;
+    this.onAdaptiveSuccess = options.onAdaptiveSuccess;
     this.recovery = options.recovery ?? new RecoveryManager({
       registry: this.registry,
       events: this.events,
@@ -222,7 +245,11 @@ export class AgentCore {
       });
       this.events.emit({ name: aborted && mode === 'pause' ? 'TASK_PAUSED' : aborted ? 'TASK_CANCELLED' : 'TASK_FAILED', taskId, payload: { error: message }, timestamp: Date.now() });
       this.finalizeTask(taskId, aborted ? (mode === 'pause' ? 'cancelled' : 'cancelled') : 'failed');
-      this.episodeLogger?.record(buildEpisodeRecord(this.store.get(taskId)!));
+      if (this.episodeLogger) {
+        this.recordTaskEpisode(this.store.get(taskId)!);
+      } else {
+        console.warn("[episode] episodeLogger undefined — task not logged", taskId);
+      }
       return this.store.get(taskId)!;
     } finally {
       this.controllers.delete(taskId);
@@ -341,7 +368,11 @@ export class AgentCore {
       });
       this.finalizeTask(taskId, aborted ? 'cancelled' : 'failed');
       this.events.emit({ name: aborted ? 'TASK_CANCELLED' : 'TASK_FAILED', taskId, payload: { error: message }, timestamp: Date.now() });
-      this.episodeLogger?.record(buildEpisodeRecord(this.store.get(taskId)!));
+      if (this.episodeLogger) {
+        this.recordTaskEpisode(this.store.get(taskId)!);
+      } else {
+        console.warn("[episode] episodeLogger undefined — task not logged", taskId);
+      }
       return this.store.get(taskId)!;
     } finally {
       this.controllers.delete(taskId);
@@ -459,7 +490,11 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'cancelled');
         this.events.emit({ name: 'TASK_CANCELLED', taskId: task.id, timestamp: Date.now() });
-        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+        if (this.episodeLogger) {
+          this.recordTaskEpisode(task, lastAchieve);
+        } else {
+          console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+        }
         return;
       }
 
@@ -547,7 +582,11 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'failed');
         this.events.emit({ name: 'TASK_FAILED', taskId: task.id, payload: { error: step.error, stepId: step.id }, timestamp: Date.now() });
-        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+        if (this.episodeLogger) {
+          this.recordTaskEpisode(task, lastAchieve);
+        } else {
+          console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+        }
         return;
       }
       step.input = resolveContextRefs(step.input, taskContext);
@@ -615,8 +654,19 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'cancelled');
         this.events.emit({ name: 'TASK_CANCELLED', taskId: task.id, timestamp: Date.now() });
-        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+        if (this.episodeLogger) {
+          this.recordTaskEpisode(task, lastAchieve);
+        } else {
+          console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+        }
         return;
+      }
+
+      if (finishedStep.status === 'completed') {
+        const recovered = (step as PlanStep & { _recoveredFrom?: { tool: string; error: string } })._recoveredFrom;
+        if (recovered) {
+          this.onAdaptiveSuccess?.(recovered.tool, recovered.error, finishedStep.toolName);
+        }
       }
 
       if (finishedStep.status !== 'completed' && finishedStep.status !== 'uncertain') {
@@ -734,6 +784,34 @@ export class AgentCore {
           // honest failure below. The legacy fallback must NOT run after a
           // bounded planner has refused — that would defeat the bound.
         } else {
+          // Adaptive causal diagnosis fallback (learned recoveries + capability siblings)
+          const tried = new Set(
+            plan.steps
+              .filter((s) => s.status === 'failed')
+              .map((s) => s.toolName)
+          );
+          const adaptive = this.adaptiveFallback?.(
+            finishedStep,
+            finishedStep.error || 'unknown error',
+            tried
+          );
+          if (adaptive) {
+            (adaptive.step as PlanStep & { _recoveredFrom?: { tool: string; error: string } })._recoveredFrom = {
+              tool: finishedStep.toolName,
+              error: finishedStep.error || 'unknown error',
+            };
+            plan.steps.splice(index + 1, 0, adaptive.step);
+            plan.revision += 1;
+            this.events.emit({
+              name: 'NOTICE',
+              taskId: task.id,
+              payload: {
+                message: `${adaptive.hypothesis} Switching to ${adaptive.step.toolName}${adaptive.fromMemory ? ' (recalled from past fix)' : ''}.`,
+              },
+              timestamp: Date.now(),
+            });
+            continue;
+          }
           // Planner alternative hook (legacy fallback, only without Phase 16)
           const alternative = this.planner.proposeAlternative(step, finishedStep.error || 'unknown error');
           if (alternative) {
@@ -756,7 +834,11 @@ export class AgentCore {
         });
         this.finalizeTask(task.id, 'failed');
         this.events.emit({ name: 'TASK_FAILED', taskId: task.id, payload: { error: finishedStep.error, stepId: step.id }, timestamp: Date.now() });
-        this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+        if (this.episodeLogger) {
+          this.recordTaskEpisode(task, lastAchieve);
+        } else {
+          console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+        }
         return;
       }
 
@@ -780,7 +862,11 @@ export class AgentCore {
             payload: { summary: this.store.get(task.id)?.summary, reason: 'objective evidence produced early' },
             timestamp: Date.now(),
           });
-          this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+          if (this.episodeLogger) {
+          this.recordTaskEpisode(task, lastAchieve);
+        } else {
+          console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+        }
           return;
         }
       }
@@ -801,13 +887,62 @@ export class AgentCore {
     });
     this.finalizeTask(task.id, 'completed');
     this.events.emit({ name: 'TASK_COMPLETED', taskId: task.id, payload: { summary: this.store.get(task.id)?.summary, verification: anyUncertain ? 'uncertain' : 'pass' }, timestamp: Date.now() });
-    this.episodeLogger?.record(buildEpisodeRecord(task, lastAchieve));
+    if (this.episodeLogger) {
+      this.recordTaskEpisode(task, lastAchieve);
+    } else {
+      console.warn("[episode] episodeLogger undefined — task not logged", task.id, task.status);
+    }
+  }
+
+  /** Record a finished task episode with inferred domain verification & implicit feedback. */
+  private recordTaskEpisode(task: AgentTask, achieve?: AchieveEvidence): void {
+    if (!this.episodeLogger) return;
+    const current = this.store.get(task.id) ?? task;
+
+    let implicitFeedback: ImplicitFeedbackSignal | undefined;
+    if (current.error && /safety\s*stop|emergency\s*stop/i.test(current.error)) {
+      implicitFeedback = buildImplicitFeedback('safety_stopped');
+    } else if (current.status === 'cancelled') {
+      implicitFeedback = buildImplicitFeedback('cancelled');
+    }
+
+    let verifier: UniversalVerifierEvidence | undefined;
+    if (!achieve && current.status === 'completed') {
+      const steps = current.plan?.steps ?? [];
+      const verifiedStep = steps.find(
+        (s) =>
+          s.status === 'completed' &&
+          s.result?.output &&
+          typeof s.result.output === 'object' &&
+          (s.result.output as Record<string, unknown>).verified === true
+      );
+      if (verifiedStep) {
+        const name = verifiedStep.toolName.toLowerCase();
+        let domain: VerifierDomain = 'command';
+        if (name.startsWith('fs.') || name.startsWith('file.') || name.includes('file')) {
+          domain = 'file';
+        } else if (name.startsWith('browser.') || name.startsWith('web.')) {
+          domain = 'browser';
+        } else if (name.startsWith('computer.')) {
+          domain = 'screen';
+        }
+        verifier = {
+          domain,
+          method: `${verifiedStep.toolName}:verified_output`,
+          verified: true,
+        };
+      }
+    }
+
+    this.episodeLogger.record(
+      buildEpisodeRecord(current, achieve, { verifier, implicitFeedback })
+    );
   }
 
   /** Resolve a step to a concrete tool: capability selection first, then direct name. */
   private resolveTool(step: PlanStep, taskId: string): { tool: AgentTool; reason: string } | null {
     if (step.capability) {
-      const selection = selectToolForCapability(this.registry, step.capability);
+      const selection = selectToolForCapability(this.registry, step.capability, this.strategySelector);
       if (selection) {
         this.cycleTrace.record(taskId, 'execute', { tool: selection.tool.name, via: 'capability', step: step.id });
         this.events.emit({

@@ -41,7 +41,17 @@ import {
   RequestCoalescer,
 } from "./src/agent/routing";
 import { createFileEpisodeSink } from "./src/server/episodeLogFile";
-import { redactEpisode } from "./src/agent/learning/episodeLog";
+import {
+  EpisodeLogger,
+  redactEpisode,
+  type ImplicitFeedbackKind,
+  type VerifierDomain,
+} from "./src/agent/learning/episodeLog";
+import { LearningStore, createFileStorageAdapter } from "./src/agent/learning/learningStore";
+import {
+  ReflectiveConsolidator,
+  type ConsolidationReport,
+} from "./src/agent/learning/reflectiveConsolidator";
 // Context Engine v1: local-first, cache-first, network-last context selection.
 // (Imported with an explicit /index specifier: './src/agent/context' already
 // refers to the Phase 10 task-context helper module context.ts.)
@@ -530,6 +540,23 @@ const BIND = process.env.KRISHA_BIND || "127.0.0.1";
 // survives reloads and is never committed. Written server-side only.
 const EPISODE_LOG_PATH = path.resolve(process.cwd(), ".krisha", "episodes.jsonl");
 const episodeLogSink = createFileEpisodeSink(EPISODE_LOG_PATH);
+const serverEpisodeLogger = new EpisodeLogger(episodeLogSink);
+const serverLearningStore = new LearningStore(
+  createFileStorageAdapter(path.resolve(process.cwd(), ".krisha", "learning-state"))
+);
+const serverConsolidator = new ReflectiveConsolidator();
+let lastConsolidationReport: ConsolidationReport | null = null;
+let episodesSinceConsolidation = 0;
+
+async function runServerConsolidation(): Promise<ConsolidationReport> {
+  const report = await serverConsolidator.consolidate(
+    serverEpisodeLogger,
+    serverLearningStore
+  );
+  lastConsolidationReport = report;
+  episodesSinceConsolidation = 0;
+  return report;
+}
 
 // E5 M1d — request size guard BEFORE body parsing: 1 MB default, 10 MB only
 // for the endpoints that legitimately carry base64 media payloads.
@@ -744,7 +771,27 @@ app.post("/api/krisha/episode", (req, res) => {
   }
   try {
     const incoming = req.body ?? {};
-    const record: { goal?: string; route?: string; steps?: unknown[]; outcome?: unknown; verified?: unknown; duration_ms?: unknown; error?: unknown; model_calls?: unknown; timestamp?: unknown; id?: unknown } = incoming;
+    const record: Record<string, unknown> = incoming;
+    const validDomains = new Set<VerifierDomain>(['screen', 'file', 'browser', 'command', 'user']);
+    const validFeedbackKinds = new Set<ImplicitFeedbackKind>([
+      'accepted', 'corrected', 're_prompted', 'undone', 'cancelled', 'safety_stopped',
+    ]);
+    const domain =
+      typeof record.domain === 'string' && validDomains.has(record.domain as VerifierDomain)
+        ? (record.domain as VerifierDomain)
+        : undefined;
+    const rawFb = record.implicitFeedback as Record<string, unknown> | undefined;
+    const implicitFeedback =
+      rawFb &&
+      typeof rawFb.kind === 'string' &&
+      validFeedbackKinds.has(rawFb.kind as ImplicitFeedbackKind) &&
+      typeof rawFb.reward === 'number'
+        ? {
+            kind: rawFb.kind as ImplicitFeedbackKind,
+            reward: Math.max(-1, Math.min(1, rawFb.reward)),
+            at: typeof rawFb.at === 'number' ? rawFb.at : Date.now(),
+          }
+        : undefined;
     const redacted = redactEpisode({
       id: String(record.id ?? ''),
       timestamp: typeof record.timestamp === 'number' ? record.timestamp : Date.now(),
@@ -759,8 +806,14 @@ app.post("/api/krisha/episode", (req, res) => {
       duration_ms: typeof record.duration_ms === 'number' ? record.duration_ms : 0,
       error: typeof record.error === 'string' ? record.error : null,
       model_calls: typeof record.model_calls === 'number' ? record.model_calls : 0,
+      ...(domain ? { domain } : {}),
+      ...(implicitFeedback ? { implicitFeedback } : {}),
     });
     episodeLogSink.append(JSON.stringify(redacted) + '\n');
+    episodesSinceConsolidation += 1;
+    if (episodesSinceConsolidation >= 20) {
+      void runServerConsolidation().catch(() => {});
+    }
     res.json({ ok: true });
   } catch {
     res.status(500).json({ ok: false, error: 'append failed' });
@@ -779,6 +832,54 @@ app.get("/api/krisha/episodes", (_req, res) => {
   } catch {
     res.status(500).json({ ok: false, error: 'read failed' });
   }
+});
+
+// Self-learning inspection, consolidation & "right to forget" endpoints (loopback-only).
+app.get("/api/krisha/learning/state", (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: 'loopback only' });
+  res.json({
+    ok: true,
+    lastConsolidationReport,
+    concepts: serverLearningStore.getAllConcepts(),
+    skills: serverLearningStore.getAllSkills(),
+    revisions: serverLearningStore.getAllRevisions(),
+    strategies: serverLearningStore.getAllStrategies(),
+  });
+});
+
+app.post("/api/krisha/learning/consolidate", async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: 'loopback only' });
+  if (stopKind() === 'ACTIVE_CREDENTIALED' || stopKind() === 'ACTIVE_NO_CREDENTIAL') {
+    return res.status(503).json({ ok: false, error: 'stopped' });
+  }
+  try {
+    const report = await runServerConsolidation();
+    res.json({ ok: true, report });
+  } catch {
+    res.status(500).json({ ok: false, error: 'consolidation failed' });
+  }
+});
+
+app.post("/api/krisha/learning/forget", (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: 'loopback only' });
+  if (stopKind() === 'ACTIVE_CREDENTIALED' || stopKind() === 'ACTIVE_NO_CREDENTIAL') {
+    return res.status(503).json({ ok: false, error: 'stopped' });
+  }
+  const kind = String(req.body?.kind ?? '');
+  const id = String(req.body?.id ?? '');
+  if (!id) return res.status(400).json({ ok: false, error: 'missing id' });
+
+  let removed = false;
+  if (kind === 'concept') {
+    removed = serverLearningStore.deleteConcept(id);
+  } else if (kind === 'revision') {
+    const rev = serverLearningStore.getAllRevisions().find((r) => r.id === id);
+    if (rev) {
+      serverLearningStore.saveRevision({ ...rev, resolved: true });
+      removed = true;
+    }
+  }
+  res.json({ ok: true, removed });
 });
 
 // Google Maps background status
@@ -1995,7 +2096,24 @@ app.post("/api/chat", async (req, res) => {
     // UNTRUSTED: it is validated, stripped of marker/override text, capped and
     // re-rendered with server-generated markers before it can be read as an
     // instruction. A malformed or hostile payload is dropped entirely.
-    const sanitizedLearned = sanitizeLearnedContext(learnedContext);
+    const serverConcepts = serverLearningStore
+      .getAllConcepts()
+      .filter((c) => c.confidence >= 0.55)
+      .sort((a, b) => b.confidence - a.confidence || b.updatedAt - a.updatedAt)
+      .slice(0, 4)
+      .map((c) => `• ${c.label}: ${c.definition}`);
+    const serverCorrections = serverLearningStore
+      .getAllCorrections()
+      .slice(-3)
+      .map((c) => `• Avoid "${c.originalMistake}": ${c.correctedKnowledge}`);
+    const combinedLearned = [
+      typeof learnedContext === 'string' ? learnedContext : '',
+      ...serverConcepts,
+      ...serverCorrections,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const sanitizedLearned = sanitizeLearnedContext(combinedLearned);
     if (sanitizedLearned.reason !== 'empty' && sanitizedLearned.reason !== 'ok') {
       console.warn(`[learned-context] ${sanitizedLearned.reason} — client payload rejected`);
     } else if (sanitizedLearned.entries.length > 0) {

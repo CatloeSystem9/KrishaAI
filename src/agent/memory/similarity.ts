@@ -50,6 +50,37 @@ const SYNONYMS: Record<string, string> = {
   dislike: 'avoid',
   avoids: 'avoid',
   avoid: 'avoid',
+  archive: 'organize',
+  clean: 'organize',
+  cleanup: 'organize',
+  tidy: 'organize',
+  organize: 'organize',
+  sort: 'organize',
+  folder: 'folder',
+  directory: 'folder',
+  dir: 'folder',
+  open: 'open',
+  launch: 'open',
+  start: 'open',
+  run: 'open',
+  find: 'find',
+  search: 'find',
+  locate: 'find',
+  lookup: 'find',
+  check: 'verify',
+  verify: 'verify',
+  inspect: 'verify',
+  delete: 'delete',
+  remove: 'delete',
+  erase: 'delete',
+  move: 'move',
+  relocate: 'move',
+  transfer: 'move',
+  installer: 'installer',
+  installers: 'installer',
+  setup: 'installer',
+  exe: 'installer',
+  msi: 'installer',
 };
 
 export function normalizeText(text: string): string {
@@ -101,4 +132,40 @@ export function containment(a: string, b: string): number {
 /** Combined similarity score in [0,1]: max of Jaccard and containment. */
 export function similarity(a: string, b: string): number {
   return Math.max(jaccard(tokenSet(a), tokenSet(b)), containment(a, b));
+}
+
+/** Character 3-gram Jaccard similarity on normalized text (catches typos/morphology). */
+export function charTrigramSimilarity(a: string, b: string): number {
+  const na = normalizeText(a);
+  const nb = normalizeText(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const trigrams = (s: string): Set<string> => {
+    const padded = ` ${s} `;
+    const out = new Set<string>();
+    for (let i = 0; i <= padded.length - 3; i++) {
+      out.add(padded.slice(i, i + 3));
+    }
+    return out;
+  };
+  return jaccard(trigrams(na), trigrams(nb));
+}
+
+/**
+ * Hybrid semantic + structural similarity in [0,1]:
+ * combines synonym-folded token similarity, character trigram similarity,
+ * and optional environment/domain tag overlap.
+ */
+export function hybridSimilarity(
+  a: string,
+  b: string,
+  domainsA?: string[],
+  domainsB?: string[]
+): number {
+  const lexical = similarity(a, b);
+  const trigram = charTrigramSimilarity(a, b);
+  const textScore = Math.max(lexical, 0.65 * lexical + 0.35 * trigram);
+  if (!domainsA?.length || !domainsB?.length) return textScore;
+  const domScore = jaccard(new Set(domainsA), new Set(domainsB));
+  return Math.min(1, 0.85 * textScore + 0.15 * domScore);
 }

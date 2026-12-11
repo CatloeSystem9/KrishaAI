@@ -14,6 +14,27 @@ export { ExperienceLearning } from './experienceLearning';
 export { ErrorAnalysis } from './errorAnalysis';
 export { SkillAcquisition } from './skillAcquisition';
 export { LearningToLearn } from './learningToLearn';
+export type { RankedStrategy, CalibratedConfidence } from './learningToLearn';
+export { ReflectiveConsolidator } from './reflectiveConsolidator';
+export type {
+  ConsolidationOptions,
+  EpisodeCluster,
+  ConsolidatedLesson,
+  ConsolidationReport,
+} from './reflectiveConsolidator';
+export { SkillPromotionGate } from './skillPromotionGate';
+export type {
+  SkillPromotionOptions,
+  PromotionResult,
+  RegressionCheckResult,
+} from './skillPromotionGate';
+export { ProblemSolver } from './problemSolver';
+export type {
+  FailureCause,
+  FailureDiagnosis,
+  AnalogicalMatch,
+} from './problemSolver';
+export * from './episodeLog';
 export { formatLearningContext } from './contextFormatter';
 export { LearningOrchestrator } from './learningOrchestrator';
 export type { LearningOrchestratorOptions } from './learningOrchestrator';

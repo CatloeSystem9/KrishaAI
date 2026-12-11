@@ -407,10 +407,23 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   assertEqual((stopped.output as any).running, false, 'screen.live stops the watcher');
   assertEqual(watcher.isRunning(), false, 'watcher actually stopped');
 
-  // Schema enforcement.
-  const badInput = await registry.execute('screen.live', {}, CTX(perms, 't5'));
-  assertEqual(badInput.success, false, 'missing required input rejected');
-  assertEqual(badInput.errorKind, 'invalid_input', 'classified invalid_input');
+  // Schema enforcement: the reported argument mismatch — a caller passing
+  // `question` (like screen.observe) to screen.live must not be rejected with
+  // "Missing required input enable / Unexpected input question". A question
+  // without enable is a harmless status query; with enable it starts watching.
+  const questionOnly = await registry.execute('screen.live', { question: 'what is on the screen' }, CTX(perms, 't5'));
+  assertEqual(questionOnly.success, true, 'screen.live with a question (no enable) is a status query, not a schema error');
+  assertEqual(questionOnly.errorKind, undefined, 'no schema error for the question argument');
+  assertEqual((questionOnly.output as any).running, false, 'status query reflects the stopped watcher');
+
+  const startedAgain = await registry.execute('screen.live', { enable: true, question: 'calculator' }, CTX(perms, 't6'));
+  assertEqual(startedAgain.success, true, 'screen.live accepts enable + question and starts watching');
+  assertEqual(watcher.isRunning(), true, 'watcher running after enable+question');
+
+  // A genuinely invalid input (wrong type) is still rejected.
+  const badType = await registry.execute('screen.live', { enable: 'yes' }, CTX(perms, 't7'));
+  assertEqual(badType.success, false, 'wrong input type rejected');
+  assertEqual(badType.errorKind, 'invalid_input', 'classified invalid_input');
 
   // Audit records for executed tools.
   assert(audit.recent(20).some((e) => e.kind === 'executed' && e.tool === 'screen.live'), 'screen.live executions audited');

@@ -19,7 +19,7 @@ import type { AgentEvent, AgentEventBus } from '../events';
 import type { ToolRegistry } from '../toolRegistry';
 import { selectToolForCapability } from '../toolSelector';
 import type { AgentGoal, AgentPlan, AgentTask, PlanStep } from '../types';
-import { similarity } from '../memory/similarity';
+import { hybridSimilarity } from '../memory/similarity';
 import { detectCorrection } from '../memory/memoryService';
 import type { MemoryService } from '../memory/memoryService';
 import { localStorageAdapter } from '../taskState';
@@ -328,7 +328,7 @@ export class LearningService {
     for (const workflow of this.store.workflows) {
       if (!isReusable(workflow)) continue;
 
-      const goalSimilarity = similarity(goalPattern, workflow.trigger.goalPattern);
+      const goalSimilarity = hybridSimilarity(goalPattern, workflow.trigger.goalPattern, undefined, workflow.trigger.domains);
       if (goalSimilarity < GOAL_MATCH_THRESHOLD) continue;
 
       const { coverage, reasons } = this.environmentCompatibility(workflow);
@@ -548,7 +548,7 @@ export class LearningService {
     let best: LearnedWorkflow | null = null;
     let bestScore = GOAL_MATCH_THRESHOLD;
     for (const workflow of this.store.workflows) {
-      const score = similarity(goalPattern, workflow.trigger.goalPattern);
+      const score = hybridSimilarity(goalPattern, workflow.trigger.goalPattern, undefined, workflow.trigger.domains);
       if (score > bestScore) {
         bestScore = score;
         best = workflow;

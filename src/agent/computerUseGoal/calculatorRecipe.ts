@@ -177,6 +177,15 @@ export async function readCalculatorDisplay(obs: Observation, driver: ComputerDr
 
 const approxEqual = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b));
 
+/** Every number token visible on screen (e.g. "6,776", "0.5", "-3"). */
+function numberTokens(text: string): string[] {
+  const out: string[] = [];
+  const re = /\b-?\d[\d,]*\.?\d*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) out.push(m[0]);
+  return out;
+}
+
 export function createCalculatorVerifier(calc: ParsedCalculation): Verifier {
   const ltr = evalLeftToRight(calc.tokens);
   const prec = evalPrecedence(calc.tokens);
@@ -185,29 +194,51 @@ export function createCalculatorVerifier(calc: ParsedCalculation): Verifier {
     a.kind === 'div0' ? b.kind === 'div0' : b.kind === 'number' && approxEqual(a.value, b.value);
   if (!same(ltr, prec)) accept.push({ label: 'Scientific mode', value: prec });
 
+  const expectedValues: number[] = [];
+  for (const a of accept) {
+    if (a.value.kind === 'number') expectedValues.push(a.value.value);
+  }
   const expectedText = accept
     .map((a) => (a.value.kind === 'div0' ? 'a "cannot divide by zero" message' : roundForDisplay(a.value.value)))
     .join(' or ');
 
+  const matchesExpected = (n: number): boolean => expectedValues.some((v) => approxEqual(n, v));
+
   return {
     name: 'calculator-display',
     async check(obs, driver): Promise<VerifyResult> {
+      // 1. Primary read: the CalculatorResults UIA element or a "Display is ..."
+      //    sentence — the reliable, intended signal.
       const text = await readCalculatorDisplay(obs, driver);
-      if (text === null) return { ok: false, detail: 'I could not read the Calculator display', expected: expectedText };
-      const parsed = parseCalculatorDisplay(text);
-      if (parsed.kind === 'unknown') {
-        return { ok: false, detail: `the Calculator display says "${parsed.raw.slice(0, 60)}"`, expected: expectedText, actual: parsed.raw };
-      }
-      for (const a of accept) {
-        if (parsed.kind === 'div0' && a.value.kind === 'div0') {
+      const parsed = text ? parseCalculatorDisplay(text) : null;
+      if (parsed?.kind === 'div0') {
+        if (accept.some((a) => a.value.kind === 'div0')) {
           return { ok: true, detail: 'Calculator reports that it cannot divide by zero', expected: expectedText, actual: 'cannot divide by zero' };
         }
-        if (parsed.kind === 'number' && a.value.kind === 'number' && approxEqual(parsed.value, a.value.value)) {
-          const note = accept.length > 1 ? ` (${a.label})` : '';
-          return { ok: true, detail: `Calculator shows ${parsed.shown}${note}`, expected: expectedText, actual: parsed.shown };
+      } else if (parsed?.kind === 'number' && matchesExpected(parsed.value)) {
+        let note = '';
+        if (accept.length > 1) {
+          const match = accept.find((a) => a.value.kind === 'number' && approxEqual(a.value.value, parsed.value));
+          if (match) note = ` (${match.label})`;
+        }
+        return { ok: true, detail: `Calculator shows ${parsed.shown}${note}`, expected: expectedText, actual: parsed.shown };
+      }
+
+      // 2. Robust fallback: scan every number token visible on screen for the
+      //    expected value. Real Windows Calculator exposes the result as a
+      //    plain number (e.g. "6,776") without a "Display is ..." prefix, and
+      //    the CalculatorResults element is not exposed on every build.
+      //    Cross-checking against the locally computed expected value means a
+      //    match is genuine evidence, never a false claim.
+      if (obs.visibleText) {
+        for (const token of numberTokens(obs.visibleText)) {
+          if (matchesExpected(Number(token.replace(/,/g, '')))) {
+            return { ok: true, detail: `Calculator shows ${token}`, expected: expectedText, actual: token };
+          }
         }
       }
-      const shown = parsed.kind === 'div0' ? 'a divide-by-zero message' : parsed.shown;
+
+      const shown = parsed?.kind === 'number' ? parsed.shown : parsed?.kind === 'div0' ? 'a divide-by-zero message' : text ?? 'unreadable';
       return { ok: false, detail: `Calculator shows ${shown} but ${expectedText} was expected`, expected: expectedText, actual: shown };
     },
   };

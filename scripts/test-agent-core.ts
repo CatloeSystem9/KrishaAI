@@ -7,6 +7,9 @@ import { AgentEventBus } from '../src/agent/events';
 import { ToolRegistry } from '../src/agent/toolRegistry';
 import { TaskStore, MemoryStorage } from '../src/agent/taskState';
 import { AgentCore } from '../src/agent/agentCore';
+import { EpisodeLogger, type EpisodeRecord, type EpisodeSink } from '../src/agent/learning/episodeLog';
+import { runAgentTask, type AgentSystem } from '../src/agent/bridge';
+import { PermissionManager } from '../src/agent/permissions';
 import {
   isMultiStepRequest,
   splitIntoClauses,
@@ -281,6 +284,46 @@ function tool(name: string, execute: AgentTool['execute'], extra: Partial<AgentT
   });
   const afterReload = new TaskStore(storage2);
   assertEqual(afterReload.get(running.id)!.status, 'interrupted' as const, 'running task marked interrupted on reload');
+}
+
+// ---------------------------------------------------------------- Entry function (runAgentTask) logs one episode
+{
+  console.log('Entry function — runAgentTask logs exactly one episode');
+  const bus = new AgentEventBus();
+  const registry = new ToolRegistry(bus);
+  registry.register(tool('computer.achieve', async () => ok({
+    output: {
+      summary: 'Done: 77 × 88 = 6,776',
+      message: 'Done: 77 × 88 = 6,776',
+      verified: true,
+      verification: { method: 'calculator-display' },
+      route: 'recipe',
+      actions: 4,
+      modelCalls: 0,
+      finalWindow: 'Calculator',
+    },
+  }), { capabilities: ['computer.achieve', 'computer.autonomous'] }));
+  const storage = new MemoryStorage();
+  const store = new TaskStore(storage);
+  const permissions = new PermissionManager();
+  const lines: string[] = [];
+  const sink: EpisodeSink = {
+    append: (line) => lines.push(line),
+    readLines: () => [...lines],
+  };
+  const logger = new EpisodeLogger(sink);
+  const goal = { description: 'Open Calculator and do 77*88', rawInput: 'Open Calculator and do 77*88', kind: 'command' as const };
+  const step1 = { id: 's1', description: 'computer.achieve', toolName: 'computer.achieve', input: { goal: 'Open Calculator and do 77*88' }, status: 'pending', attempts: 0 } as any;
+  const planner = { makePlan: () => ({ goal, steps: [step1], createdAt: Date.now(), revision: 1 }), proposeAlternative: () => null } as any;
+  const core = new AgentCore({ registry, events: bus, store, permissions, planner, episodeLogger: logger });
+  const system: AgentSystem = { core, permissions } as AgentSystem;
+  const result = await runAgentTask(system, 'Open Calculator and do 77*88');
+  assertEqual(result.task.status, 'completed', 'task completed');
+  assertEqual(lines.length, 1, 'exactly one episode logged');
+  const rec = JSON.parse(lines[0]) as EpisodeRecord;
+  assert(rec.verified === true, 'verified=true for goal-runner confirmed run');
+  assert(rec.goal === 'Open Calculator and do 77*88', 'carries the computer.achieve goal');
+  assert(typeof rec.model_calls === 'number', 'has model_calls');
 }
 
 // ---------------------------------------------------------------- summary

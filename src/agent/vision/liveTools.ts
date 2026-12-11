@@ -37,18 +37,20 @@ export function createLivePerceptionTools(
       capabilities: ['screen.live', 'screen.observe'],
       permissions: ['screen.observation'],
       inputSchema: {
-        required: ['enable'],
-        types: { enable: 'boolean' },
+        optional: ['enable', 'question'],
+        types: { enable: 'boolean', question: 'string' },
       },
       verification: {
         strategy: 'self_reported',
-        description: 'Reports the actual watcher state after the operation; failures are honest.',
+        description: 'Reports the actual watcher state after the operation; failures are honest. A `question` is accepted for compatibility with screen.observe callers but is not needed to start or stop watching.',
       },
       timeoutMs: 5000,
       async execute(input): Promise<ToolResult> {
-        const enable = input.enable === true;
+        const enable = input.enable;
+        // `question` is accepted for callers that route through screen.observe;
+        // live watching itself is a start/stop/status tool and ignores it.
         try {
-          if (enable) {
+          if (enable === true) {
             watcher.start();
             understanding.attach();
             const stats = watcher.getStats();
@@ -63,11 +65,25 @@ export function createLivePerceptionTools(
               },
             });
           }
-          watcher.stop();
+          if (enable === false) {
+            watcher.stop();
+            return ok({
+              output: {
+                summary: screened('Live screen watching stopped.', 'live-stop'),
+                running: watcher.isRunning(),
+              },
+            });
+          }
+          // enable omitted: status query — report current state without changing it.
+          const stats = watcher.getStats();
           return ok({
             output: {
-              summary: screened('Live screen watching stopped.', 'live-stop'),
+              summary: screened(
+                `Live screen watching is ${watcher.isRunning() ? 'running' : 'stopped'}.`,
+                'live-status'
+              ),
               running: watcher.isRunning(),
+              intervals: stats.currentIntervalMs,
             },
           });
         } catch (err) {

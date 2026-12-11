@@ -38,13 +38,34 @@ export function rankToolsForCapability(registry: ToolRegistry, capability: strin
     });
 }
 
-export function selectToolForCapability(registry: ToolRegistry, capability: string): ToolSelection | null {
+export function selectToolForCapability(
+  registry: ToolRegistry,
+  capability: string,
+  strategySelector?: (capability: string, candidates: string[]) => string
+): ToolSelection | null {
   const ranked = rankToolsForCapability(registry, capability);
   if (ranked.length === 0) return null;
-  const tool = ranked[0];
+  let tool = ranked[0];
+  let viaBandit = false;
+  if (ranked.length > 1 && strategySelector) {
+    try {
+      const chosenName = strategySelector(
+        capability,
+        ranked.map((t) => t.name)
+      );
+      const matched = ranked.find((t) => t.name === chosenName);
+      if (matched) {
+        tool = matched;
+        viaBandit = true;
+      }
+    } catch {
+      // Fallback to deterministic ranking if selector throws.
+    }
+  }
   const reason =
     `capability "${capability}" matched ${tool.name} ` +
-    `(cost: ${tool.cost ?? 'cheap'}, risk: ${tool.riskLevel}, reliability: ${(tool.reliability ?? 0.8).toFixed(2)})` +
+    `(cost: ${tool.cost ?? 'cheap'}, risk: ${tool.riskLevel}, reliability: ${(tool.reliability ?? 0.8).toFixed(2)}` +
+    `${viaBandit ? ', bandit-selected' : ''})` +
     (ranked.length > 1 ? ` over ${ranked.length - 1} alternative(s)` : '');
   return { tool, capability, reason, candidatesConsidered: ranked.length };
 }

@@ -28,6 +28,8 @@ import { LearningService } from './learning/learningService';
 import { EpisodeLogger, createFetchEpisodeLogger } from './learning/episodeLog';
 import { WorkflowAwarePlanner } from './learning/workflowPlanner';
 import { LearningOrchestrator } from './learning/learningOrchestrator';
+import { SkillPromotionGate } from './learning/skillPromotionGate';
+import { ProblemSolver } from './learning/problemSolver';
 import { SkillEngine, SkillAwarePlanner, createSkillTools } from './skills';
 import { getMemoryService } from './memory/memoryService';
 import { ConsolidationEngine } from './memory/consolidation';
@@ -256,6 +258,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     knowledgeGraph,
     taskResolver: (taskId) => store.get(taskId),
   });
+  const problemSolver = new ProblemSolver();
   const planner = new SkillAwarePlanner(new WorkflowAwarePlanner(new HeuristicPlanner(), learning), skills);
   const core = new AgentCore({
     registry,
@@ -274,6 +277,36 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     // server route, which appends it to .krisha/episodes.jsonl (append-only,
     // rotated at ~5 MB). Best-effort — never breaks task flow.
     episodeLogger: new EpisodeLogger(createFetchEpisodeLogger('/api/krisha/episode')),
+    strategySelector: (_capability, candidates) =>
+      learningOrchestrator.learningToLearn.selectBestStrategy(
+        'tool_result',
+        learningOrchestrator.store,
+        candidates
+      ),
+    adaptiveFallback: (step, error, excluded) => {
+      const res = problemSolver.proposeAlternative(
+        step,
+        error,
+        registry,
+        learningOrchestrator.store,
+        excluded
+      );
+      return res
+        ? {
+            step: res.step,
+            hypothesis: res.diagnosis.hypothesis,
+            fromMemory: res.fromMemory,
+          }
+        : null;
+    },
+    onAdaptiveSuccess: (failedTool, error, winningTool) => {
+      problemSolver.recordRecoverySuccess(
+        failedTool,
+        error,
+        winningTool,
+        learningOrchestrator.store
+      );
+    },
   });
 
   registry.registerAll(createBrowserTools());
@@ -755,6 +788,42 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   // Krix Learning Mechanism: event-driven concept, experience & correction learning.
   const detachLearningOrchestrator = learningOrchestrator.attach(bus);
 
+  // Bandit feedback & automatic safe skill promotion on verified workflows.
+  const skillPromotionGate = new SkillPromotionGate();
+  const detachBanditSuccess = bus.on('TOOL_COMPLETED', (ev) => {
+    const toolName = String((ev.payload as { toolName?: string } | undefined)?.toolName ?? '');
+    if (!toolName || toolName === 'system.note') return;
+    learningOrchestrator.learningToLearn.trackAttempt(
+      toolName,
+      'tool_result',
+      true,
+      `tool:${toolName}`,
+      learningOrchestrator.store
+    );
+  });
+  const detachBanditFailure = bus.on('TOOL_FAILED', (ev) => {
+    const toolName = String((ev.payload as { toolName?: string } | undefined)?.toolName ?? '');
+    if (!toolName || toolName === 'system.note') return;
+    learningOrchestrator.learningToLearn.trackAttempt(
+      toolName,
+      'tool_result',
+      false,
+      `tool:${toolName}`,
+      learningOrchestrator.store
+    );
+  });
+  const detachSkillPromo = bus.on('TASK_COMPLETED', () => {
+    for (const wf of learning.store.workflows) {
+      if (wf.status !== 'active' || wf.confidence < 0.7 || wf.usage.successfulUses < 3) continue;
+      void skillPromotionGate.evaluateAndPromote(wf, learningOrchestrator.store, {
+        sandboxCheck: async (candidate) => ({
+          passed: candidate.steps.every((s) => registry.get(s.toolName) !== undefined),
+          reason: 'all workflow tools verified in registry',
+        }),
+      });
+    }
+  });
+
   // Learned Skills v1: subscribe to the shared bus (verified-success learning
   // + skill-reuse outcome recording). Event-driven only; never polls.
   const detachSkills = skills.attach();
@@ -908,6 +977,9 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
       screenUnderstanding.detach();
       detachLearning();
       detachLearningOrchestrator();
+      detachBanditSuccess();
+      detachBanditFailure();
+      detachSkillPromo();
       detachSkills();
       detachGoals();
       detachObservation();

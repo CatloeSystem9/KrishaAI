@@ -24,9 +24,55 @@ import { SECRET_VALUE_RE } from './learningTypes';
 
 const MAX_RECORD_BYTES = 4000; // ~4 KB per record cap
 
-/** One finished task. `verified` is true only when the goal-runner verifier
- * confirmed real state (computer.achieve output.verified). Every other task
- * is verified=false. */
+/** Supported verification domains for universal grounded episodes. */
+export type VerifierDomain = 'screen' | 'file' | 'browser' | 'command' | 'user';
+
+/** Universal verifier evidence beyond computer.achieve (file, browser, command, user). */
+export interface UniversalVerifierEvidence {
+  domain: VerifierDomain;
+  method: string;
+  verified: boolean;
+}
+
+/** Implicit user-feedback signals captured from post-task interaction. */
+export type ImplicitFeedbackKind =
+  | 'accepted'
+  | 'corrected'
+  | 're_prompted'
+  | 'undone'
+  | 'cancelled'
+  | 'safety_stopped';
+
+export interface ImplicitFeedbackSignal {
+  kind: ImplicitFeedbackKind;
+  /** Bounded scalar reward in [-1, 1]. */
+  reward: number;
+  at: number;
+}
+
+const IMPLICIT_REWARD_MAP: Record<ImplicitFeedbackKind, number> = {
+  accepted: 1.0,
+  re_prompted: -0.5,
+  corrected: -0.8,
+  undone: -0.8,
+  cancelled: -1.0,
+  safety_stopped: -1.0,
+};
+
+/** Compute bounded reward in [-1, 1] for an implicit user feedback signal. */
+export function buildImplicitFeedback(
+  kind: ImplicitFeedbackKind,
+  at = Date.now()
+): ImplicitFeedbackSignal {
+  return {
+    kind,
+    reward: IMPLICIT_REWARD_MAP[kind],
+    at,
+  };
+}
+
+/** One finished task. `verified` is true only when an independent verifier
+ * confirmed real state (computer.achieve or a universal domain verifier). */
 export interface EpisodeRecord {
   id: string;
   timestamp: number; // epoch ms
@@ -40,6 +86,10 @@ export interface EpisodeRecord {
   model_calls: number; // real model-call count when the goal runner was used
   /** How the goal was verified (method only - never raw screen text). */
   verification?: { method: string };
+  /** Domain of the verifier when known. */
+  domain?: VerifierDomain;
+  /** Optional implicit user-feedback signal (never raw user text). */
+  implicitFeedback?: ImplicitFeedbackSignal;
 }
 
 /** The computer.achieve goal-runner result that grounds a verified episode. */
@@ -61,7 +111,14 @@ export interface EpisodeSink {
 }
 
 /** Build a thin episode record from a finished AgentTask. */
-export function buildEpisodeRecord(task: AgentTask, achieve?: AchieveEvidence): EpisodeRecord {
+export function buildEpisodeRecord(
+  task: AgentTask,
+  achieve?: AchieveEvidence,
+  extra?: {
+    verifier?: UniversalVerifierEvidence;
+    implicitFeedback?: ImplicitFeedbackSignal;
+  }
+): EpisodeRecord {
   const steps = (task.plan?.steps ?? []).map((s) => ({
     type: s.toolName,
     result: s.status,
@@ -76,10 +133,9 @@ export function buildEpisodeRecord(task: AgentTask, achieve?: AchieveEvidence): 
   else if (task.status === 'failed' || task.status === 'cancelled') outcome = 'fail';
   else if (task.status === 'uncertain') outcome = 'uncertain';
 
-  // verified is true ONLY when the goal-runner verifier confirmed real state
-  // (computer.achieve output.verified). Agent-core 'pass' alone is not enough:
-  // every other task is verified=false.
-  const verified = achieve?.verified === true;
+  // verified is true ONLY when an independent verifier confirmed real state
+  // (computer.achieve output.verified or a universal domain verifier).
+  const verified = achieve?.verified === true || extra?.verifier?.verified === true;
   const duration_ms = Math.max(0, (task.completedAt ?? task.updatedAt) - task.createdAt);
 
   const record: EpisodeRecord = {
@@ -94,7 +150,16 @@ export function buildEpisodeRecord(task: AgentTask, achieve?: AchieveEvidence): 
     error: task.error ?? null,
     model_calls: achieve?.model_calls ?? executed,
   };
-  if (achieve?.verification) record.verification = achieve.verification;
+  if (achieve?.verification) {
+    record.verification = achieve.verification;
+    record.domain = 'screen';
+  } else if (extra?.verifier) {
+    record.verification = { method: extra.verifier.method };
+    record.domain = extra.verifier.domain;
+  }
+  if (extra?.implicitFeedback) {
+    record.implicitFeedback = extra.implicitFeedback;
+  }
   return record;
 }
 
@@ -126,13 +191,19 @@ export function serializeEpisode(record: EpisodeRecord): string {
   return JSON.stringify(record);
 }
 
+/** UTF-8 byte length of a string. Works in browsers (TextEncoder) and Node (Buffer). */
+function utf8ByteLength(s: string): number {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
+  return Buffer.byteLength(s, 'utf8');
+}
+
 /**
  * Ensure a serialized line fits the per-record byte cap by truncating the
  * goal, then the error, then dropping steps — never emitting invalid JSON.
  */
 export function fitRecordToBytes(record: EpisodeRecord, maxBytes = MAX_RECORD_BYTES): EpisodeRecord {
   let r = record;
-  const toBytes = (x: EpisodeRecord) => Buffer.byteLength(serializeEpisode(x), 'utf8');
+  const toBytes = (x: EpisodeRecord) => utf8ByteLength(serializeEpisode(x));
   if (toBytes(r) <= maxBytes) return r;
   r = { ...r, goal: r.goal.slice(0, 120) };
   if (toBytes(r) <= maxBytes) return r;
@@ -158,9 +229,32 @@ export class EpisodeLogger {
       const redacted = redactEpisode(episode);
       const fitted = fitRecordToBytes(redacted, this.maxRecordBytes);
       this.sink.append(serializeEpisode(fitted) + '\n');
+      console.info("[episode] recorded", fitted.id, fitted.outcome, fitted.verified);
     } catch {
       // a broken logger must never break task flow
     }
+  }
+
+  /** Return all readable episodes in chronological order. Never throws. */
+  readAll(sinceMs = 0): EpisodeRecord[] {
+    const lines: string[] = [];
+    try {
+      lines.push(...this.sink.readLines());
+    } catch {
+      return [];
+    }
+    const out: EpisodeRecord[] = [];
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line) as EpisodeRecord;
+        if (!sinceMs || (typeof parsed.timestamp === 'number' && parsed.timestamp >= sinceMs)) {
+          out.push(parsed);
+        }
+      } catch {
+        // ignore corrupt lines
+      }
+    }
+    return out;
   }
 
   /** Return the last N episodes (chronological order). Never throws. */
